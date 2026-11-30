@@ -132,10 +132,12 @@ export function AnalysisHistorySidebar({
                         autoFocus
                       />
                     ) : (
-                      <div className="truncate min-w-0">
-                        <div className="truncate text-sm text-foreground">{s.title}</div>
+                      <div className="flex-1 min-w-0 pr-1" title={s.title}>
+                        <div className="text-sm text-foreground line-clamp-2 leading-snug break-words">
+                          {s.title}
+                        </div>
                         {s.dataset_name && (
-                          <div className="text-xs text-muted-foreground truncate mt-0.5">
+                          <div className="text-xs text-muted-foreground truncate mt-1">
                             {s.dataset_name} · {s.run_count}{" "}
                             {s.run_count === 1 ? "query" : "queries"}
                           </div>
@@ -144,7 +146,7 @@ export function AnalysisHistorySidebar({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition">
+                  <div className="flex items-center gap-1 shrink-0 opacity-80 group-hover:opacity-100 transition">
                     {isEditing ? (
                       <>
                         <button
