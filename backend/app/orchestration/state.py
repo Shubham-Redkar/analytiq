@@ -48,6 +48,7 @@ class WorkflowState(TypedDict):
     question: str
     dataset_context: DatasetAnalyticalContext
     dataset_parquet_path: str
+    conversation_context: NotRequired[str | None]
 
     # 2. Control & Budget (Optional / Mutable in graph)
     status: NotRequired[OrchestrationStatus]

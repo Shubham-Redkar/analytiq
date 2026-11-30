@@ -193,6 +193,7 @@ def build_analytical_workflow_graph(
                 plan, _meta = await planner.plan(
                     question=question,
                     context=ctx,
+                    conversation_context=state.get("conversation_context"),
                 )
         except Exception as e:
             duration_ms = (time.monotonic() - t0) * 1000

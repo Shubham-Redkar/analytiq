@@ -83,11 +83,15 @@ PLAN_JSON_SCHEMA = {
 }
 
 
-def build_planner_user_message(context_json: str, user_question: str) -> str:
+def build_planner_user_message(
+    context_json: str, user_question: str, conversation_context: str | None = None
+) -> str:
     """Format structured user message separating untrusted dataset metadata from instructions."""
+    history_block = (
+        f"\nRECENT CONVERSATION CONTEXT:\n{conversation_context}\n" if conversation_context else ""
+    )
     return f"""DATASET SCHEMA:
-{context_json}
-
+{context_json}{history_block}
 USER QUESTION:
 {user_question}
 

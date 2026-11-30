@@ -54,10 +54,11 @@ class AnalyticalPlanner:
         self,
         question: str,
         context: DatasetAnalyticalContext,
+        conversation_context: str | None = None,
     ) -> tuple[StructuredAnalyticalPlan, dict[str, Any]]:
         """Generate an initial structured analytical plan for the user question."""
         context_str = serialize_context_for_prompt(context)
-        user_msg = build_planner_user_message(context_str, question)
+        user_msg = build_planner_user_message(context_str, question, conversation_context)
 
         messages = [
             ChatMessage(role=MessageRole.SYSTEM, content=PLANNER_SYSTEM_PROMPT),
