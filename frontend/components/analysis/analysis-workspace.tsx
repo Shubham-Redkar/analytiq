@@ -56,11 +56,13 @@ function mapErrorToUserFriendlyMessage(status: number, message: string): string 
 interface AnalysisWorkspaceProps {
   initialDatasets: Dataset[];
   selectedDatasetId?: string | null;
+  initialSessionId?: string | null;
 }
 
 export function AnalysisWorkspace({
   initialDatasets,
   selectedDatasetId: defaultDatasetId,
+  initialSessionId,
 }: AnalysisWorkspaceProps) {
   const router = useRouter();
   const [datasets] = useState<Dataset[]>(initialDatasets);
@@ -69,7 +71,8 @@ export function AnalysisWorkspace({
   );
 
   const [sessions, setSessions] = useState<AnalysisSessionSummary[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(initialSessionId || null);
+  const activeSessionIdRef = useRef<string | null>(initialSessionId || null);
   const [isCreatingReport, setIsCreatingReport] = useState(false);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
   const [isRunning, setIsRunning] = useState<boolean>(false);
@@ -129,63 +132,138 @@ export function AnalysisWorkspace({
   }, [activeDatasetId]);
 
   // Load historical session runs
-  const handleSelectSession = async (sessionId: string) => {
-    try {
-      setIsRunning(false);
-      setGeneralError(null);
-      setCurrentProgressEvent(null);
-      setActiveTurnId(null);
-      const session = await api.getAnalysisSession(sessionId);
-      setActiveSessionId(session.id);
-      if (session.dataset_id !== activeDatasetId) {
-        setActiveDatasetId(session.dataset_id);
-      }
+  const handleSelectSession = React.useCallback(
+    async (sessionId: string) => {
+      try {
+        setIsRunning(false);
+        setGeneralError(null);
+        setCurrentProgressEvent(null);
+        setActiveTurnId(null);
+        const session = await api.getAnalysisSession(sessionId);
+        activeSessionIdRef.current = session.id;
+        setActiveSessionId(session.id);
+        if (typeof window !== "undefined") {
+          const url = new URL(window.location.href);
+          url.searchParams.set("session_id", session.id);
+          window.history.replaceState({}, "", url.toString());
+        }
+        if (session.dataset_id !== activeDatasetId) {
+          setActiveDatasetId(session.dataset_id);
+        }
 
-      // Reconstruct ConversationTurn array from saved runs
-      const reconstructed: ConversationTurn[] = session.runs.map((r) => {
-        const resp: WorkflowAnalysisResponse = {
-          request_id: r.request_id,
-          dataset_id: session.dataset_id,
-          status: r.status,
-          question: r.question,
-          intent: r.intent,
-          executed_sql: r.executed_sql,
-          columns: r.columns,
-          rows: r.rows,
-          returned_row_count: r.returned_row_count,
-          dataset_row_count: r.dataset_row_count,
-          total_row_count: r.total_row_count,
-          truncated: r.truncated,
-          unsupported_reason: r.unsupported_reason,
-          error_message: r.error_message,
-          evidence: r.evidence,
-          verification: r.verification,
-          clarification: r.clarification,
-          trace_events: [],
-          total_llm_calls: 0,
-          correction_attempts: 0,
-          total_duration_ms: 0,
-        };
-        return {
-          id: r.request_id || r.id,
-          question: r.question,
-          status: r.status === "failed" ? "failed" : "completed",
-          response: resp,
-          errorMessage: r.error_message,
-        };
-      });
-      setTurns(reconstructed);
-    } catch (e: unknown) {
-      setGeneralError(e instanceof Error ? e.message : "Failed to load session history.");
+        // Reconstruct ConversationTurn array from saved runs
+        const reconstructed: ConversationTurn[] = session.runs.map((r) => {
+          const resp: WorkflowAnalysisResponse = {
+            request_id: r.request_id,
+            dataset_id: session.dataset_id,
+            session_id: session.id,
+            status: r.status,
+            question: r.question,
+            intent: r.intent,
+            executed_sql: r.executed_sql,
+            columns: r.columns,
+            rows: r.rows,
+            returned_row_count: r.returned_row_count,
+            dataset_row_count: r.dataset_row_count,
+            total_row_count: r.total_row_count,
+            truncated: r.truncated,
+            unsupported_reason: r.unsupported_reason,
+            error_message: r.error_message,
+            evidence: r.evidence,
+            verification: r.verification,
+            clarification: r.clarification,
+            trace_events: [],
+            total_llm_calls: 0,
+            correction_attempts: 0,
+            total_duration_ms: 0,
+          };
+          return {
+            id: r.request_id || r.id,
+            question: r.question,
+            status: r.status === "failed" ? "failed" : "completed",
+            response: resp,
+            errorMessage: r.error_message,
+          };
+        });
+        setTurns(reconstructed);
+      } catch (e: unknown) {
+        setGeneralError(e instanceof Error ? e.message : "Failed to load session history.");
+      }
+    },
+    [activeDatasetId]
+  );
+
+  // If initialSessionId is provided (e.g. from URL / browser refresh), load that session
+  useEffect(() => {
+    let ignore = false;
+    async function loadInitialSession() {
+      if (!initialSessionId) return;
+      try {
+        const session = await api.getAnalysisSession(initialSessionId);
+        if (ignore) return;
+        activeSessionIdRef.current = session.id;
+        setActiveSessionId(session.id);
+        if (session.dataset_id !== activeDatasetId) {
+          setActiveDatasetId(session.dataset_id);
+        }
+        const reconstructed: ConversationTurn[] = session.runs.map((r) => {
+          const resp: WorkflowAnalysisResponse = {
+            request_id: r.request_id,
+            dataset_id: session.dataset_id,
+            session_id: session.id,
+            status: r.status,
+            question: r.question,
+            intent: r.intent,
+            executed_sql: r.executed_sql,
+            columns: r.columns,
+            rows: r.rows,
+            returned_row_count: r.returned_row_count,
+            dataset_row_count: r.dataset_row_count,
+            total_row_count: r.total_row_count,
+            truncated: r.truncated,
+            unsupported_reason: r.unsupported_reason,
+            error_message: r.error_message,
+            evidence: r.evidence,
+            verification: r.verification,
+            clarification: r.clarification,
+            trace_events: [],
+            total_llm_calls: 0,
+            correction_attempts: 0,
+            total_duration_ms: 0,
+          };
+          return {
+            id: r.request_id || r.id,
+            question: r.question,
+            status: r.status === "failed" ? "failed" : "completed",
+            response: resp,
+            errorMessage: r.error_message,
+          };
+        });
+        setTurns(reconstructed);
+      } catch (e: unknown) {
+        if (!ignore) {
+          setGeneralError(e instanceof Error ? e.message : "Failed to load session history.");
+        }
+      }
     }
-  };
+    void loadInitialSession();
+    return () => {
+      ignore = true;
+    };
+  }, [initialSessionId, activeDatasetId]);
 
   const handleNewSession = () => {
+    activeSessionIdRef.current = null;
     setActiveSessionId(null);
     setTurns([]);
     setCurrentProgressEvent(null);
     setActiveTurnId(null);
     setGeneralError(null);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("session_id");
+      window.history.replaceState({}, "", url.toString());
+    }
   };
 
   const handleRenameSession = async (sessionId: string, title: string) => {
@@ -277,7 +355,7 @@ export function AnalysisWorkspace({
           signal: abortController.signal,
           body: JSON.stringify({
             question,
-            session_id: activeSessionId || undefined,
+            session_id: activeSessionIdRef.current || activeSessionId || undefined,
           }),
         });
 
@@ -316,8 +394,26 @@ export function AnalysisWorkspace({
                 activeRequestIdRef.current = event.request_id;
                 setCurrentProgressEvent(event);
 
+                if (
+                  event.session_id &&
+                  (!activeSessionIdRef.current || activeSessionIdRef.current !== event.session_id)
+                ) {
+                  activeSessionIdRef.current = event.session_id;
+                  setActiveSessionId(event.session_id);
+                  // Update URL with session_id without full page reload
+                  if (typeof window !== "undefined") {
+                    const url = new URL(window.location.href);
+                    url.searchParams.set("session_id", event.session_id);
+                    window.history.replaceState({}, "", url.toString());
+                  }
+                }
+
                 if (event.event_type === "result" && event.result) {
                   receivedResult = event.result;
+                  if (event.result.session_id) {
+                    activeSessionIdRef.current = event.result.session_id;
+                    setActiveSessionId(event.result.session_id);
+                  }
                   setTurns((prev) =>
                     prev.map((t) =>
                       t.id === turnId
@@ -448,7 +544,7 @@ export function AnalysisWorkspace({
     <div className="flex h-full overflow-hidden bg-background">
       {/* Left Sidebar: Analysis Sessions & History */}
       {showHistory && (
-        <aside className="w-64 border-r p-4 bg-muted/10 shrink-0 hidden md:block">
+        <aside className="w-72 border-r p-4 bg-muted/10 shrink-0 hidden md:block">
           <AnalysisHistorySidebar
             sessions={sessions}
             currentSessionId={activeSessionId}

@@ -174,11 +174,21 @@ async def execute_dataset_workflow_analysis(
             detail=f"Dataset is in '{dataset.status}' state and not ready for analytical queries.",
         )
 
+    session = await history_service.get_or_create_session(
+        db=db,
+        user_id=current_user.id,
+        dataset_id=dataset_id,
+        session_id=payload.session_id,
+        initial_question=payload.question,
+    )
+    conv_context = history_service.build_conversation_context(session)
+
     try:
         result = await orchestration_service.execute_workflow(
             dataset=dataset,
             question=payload.question,
             user_id=current_user.id,
+            conversation_context=conv_context,
         )
     except AnalyticalOverloadError as oe:
         raise HTTPException(
@@ -188,16 +198,10 @@ async def execute_dataset_workflow_analysis(
         ) from oe
 
     response_model = WorkflowAnalysisResponse.model_validate(result)
+    response_model.session_id = session.id
 
-    # Persist in session if session_id provided or create/update session
+    # Persist in session
     try:
-        session = await history_service.get_or_create_session(
-            db=db,
-            user_id=current_user.id,
-            dataset_id=dataset_id,
-            session_id=payload.session_id,
-            initial_question=payload.question,
-        )
         await history_service.persist_run(
             db=db,
             session=session,
@@ -254,6 +258,8 @@ async def execute_dataset_workflow_stream(
         initial_question=payload.question,
     )
 
+    conv_context = history_service.build_conversation_context(session)
+
     async def event_generator() -> AsyncGenerator[str, None]:
         seq = 1
         workflow_task: asyncio.Task[OrchestrationResult] | None = None
@@ -303,6 +309,7 @@ async def execute_dataset_workflow_stream(
                     question=payload.question,
                     user_id=current_user.id,
                     request_id=request_id,
+                    conversation_context=conv_context,
                 )
             )
 
@@ -340,11 +347,13 @@ async def execute_dataset_workflow_stream(
                     status="running",
                     elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
                     payload={"duration_ms": trace.duration_ms, "status": trace.status},
+                    session_id=str(session.id),
                 )
                 seq += 1
                 yield f"data: {stage_evt.model_dump_json()}\n\n"
 
             response_model = WorkflowAnalysisResponse.model_validate(result)
+            response_model.session_id = session.id
 
             # Persist run into history
             try:
@@ -364,6 +373,7 @@ async def execute_dataset_workflow_stream(
                 status=result.status,
                 elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
                 result=response_model,
+                session_id=str(session.id),
             )
             seq += 1
             yield f"data: {result_evt.model_dump_json()}\n\n"
@@ -375,6 +385,7 @@ async def execute_dataset_workflow_stream(
                 event_type="completed",
                 status="completed",
                 elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
+                session_id=str(session.id),
             )
             yield f"data: {completed_evt.model_dump_json()}\n\n"
 

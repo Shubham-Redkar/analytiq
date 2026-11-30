@@ -93,6 +93,7 @@ export interface WorkflowTraceEvent {
 export interface WorkflowAnalysisResponse {
   request_id: string;
   dataset_id: string;
+  session_id?: string | null;
   status: string;
   question: string;
   intent: string;
@@ -187,6 +188,7 @@ export interface StreamProgressEvent {
   elapsed_ms: number;
   payload?: Record<string, unknown> | null;
   result?: WorkflowAnalysisResponse | null;
+  session_id?: string | null;
 }
 
 export type ConversationItemStatus =
