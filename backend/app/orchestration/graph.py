@@ -249,7 +249,7 @@ def build_analytical_workflow_graph(
                 "trace_events": tracer.get_events(),
             }
 
-        val_result = validator.validate(sql=plan.sql, context=ctx)
+        val_result = validator.validate(sql=plan.sql, context=ctx, question=state.get("question"))
         duration_ms = (time.monotonic() - t0) * 1000
 
         tracer.record(
@@ -272,6 +272,9 @@ def build_analytical_workflow_graph(
 
         if val_result.is_valid:
             update["validated_sql"] = val_result.normalized_sql or plan.sql
+            # Clear any stale validation error from prior correction attempts
+            update["status"] = OrchestrationStatus.COMPLETED
+            update["error_message"] = None
         else:
             update["status"] = OrchestrationStatus.VALIDATION_REJECTED
             update["error_message"] = val_result.error_message
@@ -361,6 +364,7 @@ def build_analytical_workflow_graph(
                 "truncated": is_truncated,
                 "evidence": evidence,
                 "status": OrchestrationStatus.COMPLETED,
+                "error_message": None,
                 "step_count": state.get("step_count", 0) + 1,
                 "trace_events": tracer.get_events(),
             }
@@ -554,6 +558,7 @@ def build_analytical_workflow_graph(
             SQLValidationCategory.SYNTAX_ERROR,
             SQLValidationCategory.UNKNOWN_COLUMN,
             SQLValidationCategory.UNAPPROVED_FUNCTION,
+            SQLValidationCategory.SEMANTIC_ERROR,
         )
         if eligible_for_correction and budget.can_attempt_correction():
             budget.record_correction()

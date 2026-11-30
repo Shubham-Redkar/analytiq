@@ -129,8 +129,8 @@ function buildHumanReadableInsight(response: WorkflowAnalysisResponse): string |
       const topVal = formatMetricVal(top[1]);
       const secVal = formatMetricVal(second[1]);
 
-      if (top[1] === second[1]) {
-        return `${topDim} and ${secDim} tied for ${metricLabel} at ${topVal}.`;
+      if (top[1] === second[1] || topVal === secVal) {
+        return `Both ${topDim} and ${secDim} have an average ${metricLabel} of approximately ${topVal}.`;
       }
       return `${topDim}${entitySuffix} had the higher ${metricLabel} at ${topVal}, compared to ${secDim} at ${secVal}.`;
     }
@@ -140,10 +140,11 @@ function buildHumanReadableInsight(response: WorkflowAnalysisResponse): string |
       const topDim = formatDimVal(dimCol.name, top[0]);
       const topVal = formatMetricVal(top[1]);
 
-      // Check if top is tied
-      if (sorted[0][1] === sorted[1][1]) {
+      // Check if top is tied (either exact value or identical at display precision)
+      const secVal = formatMetricVal(sorted[1][1]);
+      if (sorted[0][1] === sorted[1][1] || topVal === secVal) {
         const tiedDims = sorted
-          .filter((r) => r[1] === top[1])
+          .filter((r) => r[1] === top[1] || formatMetricVal(r[1]) === topVal)
           .map((r) => formatDimVal(dimCol.name, r[0]));
         return `${tiedDims.join(" and ")} tied for the highest ${metricLabel} at ${topVal}.`;
       }

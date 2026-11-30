@@ -125,6 +125,7 @@ class SQLSecurityValidator:
         self,
         sql: str,
         context: DatasetAnalyticalContext,
+        question: str | None = None,
     ) -> SQLValidationResult:
         """Validate proposed SQL against the dataset context and return a strongly typed result."""
         # 1. Length validation
@@ -334,7 +335,30 @@ class SQLSecurityValidator:
                 )
             referenced_columns.add(valid_columns_case_map[col_lower])
 
-        # 9. Result limit inspection & safe outer constraint
+        # 9. Semantic AST check: Rate / Proportion calculations
+        # If question or alias asks for a rate/proportion, COUNT(col)/COUNT(*)
+        # is semantically invalid because COUNT(col) counts non-null rows.
+        for div in root.find_all(exp.Div):
+            left = div.this
+            right = div.expression
+            if isinstance(left, exp.Count) and isinstance(right, exp.Count):
+                # Check if left is counting a column while right is counting all or column
+                count_col = left.this
+                if isinstance(count_col, exp.Column):
+                    col_nm = count_col.name
+                    err = (
+                        f'Semantic error: Query calculates COUNT("{col_nm}") / COUNT(*), '
+                        "which computes non-null coverage instead of an outcome rate. "
+                        f'To compute rate/proportion, use AVG("{col_nm}") or '
+                        f'SUM(CASE WHEN "{col_nm}" = 1 THEN 1 ELSE 0 END) * 1.0 / COUNT(*).'
+                    )
+                    return SQLValidationResult(
+                        is_valid=False,
+                        category=SQLValidationCategory.SEMANTIC_ERROR,
+                        error_message=err,
+                    )
+
+        # 10. Result limit inspection & safe outer constraint
         has_user_limit = False
         requested_limit: int | None = None
         limit_node = root.args.get("limit")

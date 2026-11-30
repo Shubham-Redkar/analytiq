@@ -163,6 +163,24 @@ class PDFExporter:
             borderRadius=4,
         )
 
+        table_header_style = ParagraphStyle(
+            "TableHeader",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=8,
+            leading=10,
+            textColor=colors.HexColor("#18181B"),
+        )
+
+        table_cell_style = ParagraphStyle(
+            "TableCell",
+            parent=styles["Normal"],
+            fontName="Helvetica",
+            fontSize=8,
+            leading=10,
+            textColor=colors.HexColor("#27272A"),
+        )
+
         story: list[Any] = []
 
         # 1. Header Banner & Title
@@ -222,25 +240,49 @@ class PDFExporter:
                     section_elements.append(Paragraph(text, limitation_style))
                 elif isinstance(blk, ResultTableBlock):
                     section_elements.append(Paragraph("<b>Result Table:</b>", h2_style))
-                    # Render Table Flowable
+                    # Render Table Flowable with wrapped cells and proportional column widths
                     headers = [c.name for c in blk.columns]
-                    table_data: list[list[Any]] = [headers]
-                    for r in blk.rows[:25]:  # Preview up to 25 rows in PDF table
-                        table_data.append([str(cell if cell is not None else "") for cell in r])
 
-                    col_w = (doc.metadata.title and 480 / max(len(headers), 1)) or 100
-                    pdf_table = Table(table_data, colWidths=[col_w] * len(headers), repeatRows=1)
+                    # Estimate proportional widths based on max content lengths
+                    col_max_lens = [len(h) for h in headers]
+                    for r in blk.rows[:25]:
+                        for i, cell in enumerate(r):
+                            if i < len(col_max_lens):
+                                s_len = len(str(cell if cell is not None else ""))
+                                if s_len > col_max_lens[i]:
+                                    col_max_lens[i] = s_len
+
+                    total_len = max(sum(col_max_lens), 1)
+                    available_w = 480.0
+                    col_widths = [
+                        max(40.0, min(240.0, (col_len / total_len) * available_w))
+                        for col_len in col_max_lens
+                    ]
+                    # Normalize to exactly available_w
+                    sum_w = sum(col_widths)
+                    if sum_w > 0:
+                        col_widths = [(w / sum_w) * available_w for w in col_widths]
+
+                    header_row = [Paragraph(f"<b>{h}</b>", table_header_style) for h in headers]
+                    table_data: list[list[Any]] = [header_row]
+                    for r in blk.rows[:25]:  # Preview up to 25 rows in PDF table
+                        row_cells = []
+                        for cell in r:
+                            val_str = str(cell if cell is not None else "")
+                            row_cells.append(Paragraph(val_str, table_cell_style))
+                        table_data.append(row_cells)
+
+                    pdf_table = Table(table_data, colWidths=col_widths, repeatRows=1)
                     pdf_table.setStyle(
                         TableStyle(
                             [
                                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F4F4F5")),
-                                ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#18181B")),
-                                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                                ("FONTSIZE", (0, 0), (-1, -1), 8),
                                 ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                                 ("TOPPADDING", (0, 0), (-1, -1), 4),
+                                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
                                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E4E4E7")),
-                                ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+                                ("VALIGN", (0, 0), (-1, -1), "TOP"),
                             ]
                         )
                     )

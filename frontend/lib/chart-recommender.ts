@@ -247,6 +247,15 @@ export function recommendChart(
     }
   });
 
+  // Sort numeric columns to prioritize explicit ranking/analytical metrics over incidental numerics
+  numericCols.sort((a, b) => {
+    const aIsMetric = KNOWN_METRIC_PATTERNS.some((pat) => pat.test(a));
+    const bIsMetric = KNOWN_METRIC_PATTERNS.some((pat) => pat.test(b));
+    if (aIsMetric && !bIsMetric) return -1;
+    if (!aIsMetric && bIsMetric) return 1;
+    return 0;
+  });
+
   // Merge text + promoted categorical dims into dimensions pool
   const allDims = [...textCols, ...categoricalDimsFromNumeric];
 
