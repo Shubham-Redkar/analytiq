@@ -21,6 +21,7 @@ interface ChartContainerProps {
   rows: (string | number | boolean | null)[][];
   returnedRowCount: number;
   truncated?: boolean;
+  question?: string;
 }
 
 /** Format a numeric value for display on the chart axis / tooltip. */
@@ -43,10 +44,11 @@ export function ChartContainer({
   rows,
   returnedRowCount,
   truncated = false,
+  question,
 }: ChartContainerProps) {
   const rec: ChartRecommendation = useMemo(() => {
-    return recommendChart(columns, rows, returnedRowCount, truncated);
-  }, [columns, rows, returnedRowCount, truncated]);
+    return recommendChart(columns, rows, returnedRowCount, truncated, question);
+  }, [columns, rows, returnedRowCount, truncated, question]);
 
   const chartData = useMemo(() => {
     if (!rec.isEligible || rec.type === "table" || rec.type === "metric") {

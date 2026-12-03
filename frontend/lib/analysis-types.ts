@@ -48,7 +48,14 @@ export interface VerifiedClaim {
 }
 
 export interface VerificationSummary {
-  status: "verified" | "partially_verified" | "contradicted" | "unverified";
+  status:
+    | "verified"
+    | "partially_verified"
+    | "contradicted"
+    | "unverified"
+    | "insufficient_evidence"
+    | "unsupported"
+    | "invalid_reference";
   total_claims_proposed: number;
   verified_claims_count: number;
   contradicted_claims_count: number;

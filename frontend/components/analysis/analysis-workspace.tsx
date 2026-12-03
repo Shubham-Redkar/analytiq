@@ -717,6 +717,7 @@ export function AnalysisWorkspace({
                 <AnalysisResponseCard
                   response={turn.response}
                   onClarify={(opt) => handleSubmitQuestion(opt)}
+                  onRetry={() => handleSubmitQuestion(turn.question, turn.id)}
                 />
               )}
 

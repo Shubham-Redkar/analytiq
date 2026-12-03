@@ -158,7 +158,8 @@ export function recommendChart(
   columns: AnalyticalResultColumn[],
   rows: (string | number | boolean | null)[][],
   returnedRowCount: number,
-  truncated: boolean
+  truncated: boolean,
+  question?: string
 ): ChartRecommendation {
   if (returnedRowCount === 0 || rows.length === 0 || columns.length === 0) {
     return {
@@ -166,6 +167,23 @@ export function recommendChart(
       title: "Tabular View",
       isEligible: false,
       reason: "No result rows returned to visualize.",
+    };
+  }
+
+  // 0. Normalized missing-value overview (column_name, missing_count, missing_percentage)
+  if (
+    columns.length === 3 &&
+    columns[0].name === "column_name" &&
+    columns[1].name === "missing_count" &&
+    columns[2].name === "missing_percentage"
+  ) {
+    return {
+      type: "horizontal-bar",
+      title: "Missing Values by Column (%)",
+      dimensionColumn: "column_name",
+      metricColumn: "missing_percentage",
+      isEligible: true,
+      metricIsProportion: false,
     };
   }
 
@@ -247,8 +265,19 @@ export function recommendChart(
     }
   });
 
-  // Sort numeric columns to prioritize explicit ranking/analytical metrics over incidental numerics
+  // Sort numeric columns:
+  // 1. Prioritize metrics explicitly mentioned in the user's question (e.g. "price", "revenue", "fare", "age")
+  // 2. Fall back to known analytical metric patterns over incidental numeric columns
+  const qLower = (question || "").toLowerCase();
   numericCols.sort((a, b) => {
+    if (qLower) {
+      const aNorm = a.toLowerCase().replace(/_/g, " ");
+      const bNorm = b.toLowerCase().replace(/_/g, " ");
+      const aMentioned = qLower.includes(a.toLowerCase()) || qLower.includes(aNorm);
+      const bMentioned = qLower.includes(b.toLowerCase()) || qLower.includes(bNorm);
+      if (aMentioned && !bMentioned) return -1;
+      if (!aMentioned && bMentioned) return 1;
+    }
     const aIsMetric = KNOWN_METRIC_PATTERNS.some((pat) => pat.test(a));
     const bIsMetric = KNOWN_METRIC_PATTERNS.some((pat) => pat.test(b));
     if (aIsMetric && !bIsMetric) return -1;
