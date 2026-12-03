@@ -28,6 +28,7 @@ class VerificationStatus(StrEnum):
     """Deterministic status resulting from claim verification."""
 
     VERIFIED = "verified"
+    PARTIALLY_VERIFIED = "partially_verified"
     CONTRADICTED = "contradicted"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
     UNSUPPORTED = "unsupported"

@@ -211,7 +211,10 @@ class OrchestrationService:
                 status=OrchestrationStatus.FAILED,
                 question=question,
                 intent="Analytical query failed.",
-                error_message=f"Workflow failed: {e}",
+                error_message=(
+                    "Unable to complete this analysis due to an unexpected processing error. "
+                    "Please try again."
+                ),
                 trace_events=tracer.get_events(),
                 total_duration_ms=round((time.monotonic() - start_time) * 1000, 2),
             )

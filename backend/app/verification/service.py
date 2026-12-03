@@ -94,7 +94,11 @@ class EvidenceVerificationService:
         elif verified_count == len(claims):
             overall_status = VerificationStatus.VERIFIED
         elif verified_count > 0:
-            overall_status = VerificationStatus.VERIFIED  # Partially verified
+            overall_status = (
+                VerificationStatus.CONTRADICTED
+                if contradicted_count > 0
+                else VerificationStatus.PARTIALLY_VERIFIED
+            )
         else:
             if contradicted_count > 0:
                 overall_status = VerificationStatus.CONTRADICTED
