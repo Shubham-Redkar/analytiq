@@ -27,18 +27,18 @@ GUIDELINES:
 - When asked for the relationship or correlation between two numerical variables,
   calculate Pearson correlation:
   SELECT CORR("col1", "col2") AS correlation, COUNT(*) AS valid_pairs
-  FROM dataset WHERE NOT "col1" IS NULL AND NOT "col2" IS NULL.
+  FROM dataset WHERE "col1" IS NOT NULL AND "col2" IS NOT NULL
 - When asked for averages by gender/sex, map to the gender/sex column (e.g. "Sex") and group by it:
   SELECT "Sex" AS gender, AVG("Age") AS average_age
-  FROM dataset WHERE NOT "Age" IS NULL GROUP BY "Sex".
+  FROM dataset WHERE "Age" IS NOT NULL GROUP BY "Sex"
 - When asked about missing values, null values, or data completeness across columns,
   compute null counts directly from the schema columns on 'dataset':
   SELECT COUNT(*) - COUNT("col1") AS missing_col1, COUNT(*) - COUNT("col2") AS missing_col2
-  FROM dataset.
+  FROM dataset
   Never query imaginary tables, metadata catalogs, or non-existent columns like "column_name".
 - When asked for top or bottom records (e.g. top fares, top spenders), select the identifying
   columns (e.g. name/id) and the requested metric, ordering by the metric descending/ascending:
-  SELECT "Name", "Fare" FROM dataset ORDER BY "Fare" DESC LIMIT 5.
+  SELECT "Name", "Fare" FROM dataset ORDER BY "Fare" DESC LIMIT 5
 - Only set status="unsupported" if the user explicitly asks for future forecasting,
   machine learning predictions, or data mutation (INSERT/UPDATE/DELETE/DROP).
 - Only set status="needs_clarification" if the question is completely ambiguous and does

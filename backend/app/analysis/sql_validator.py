@@ -15,6 +15,7 @@ This validator implements an explicit, deny-by-default security policy:
 """
 
 import logging
+import re
 
 import sqlglot
 from sqlglot import exp
@@ -121,6 +122,30 @@ class SQLSecurityValidator:
         self.max_result_rows = max_result_rows
         self.max_sql_length = max_sql_length
 
+    @staticmethod
+    def _normalize_sql_input(sql: str) -> str:
+        """Strip markdown code fences and trailing sentence-ending punctuation safely."""
+        cleaned = sql.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:sql)?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+        # Strip trailing period(s) sometimes appended by LLMs from prose examples
+        cleaned = re.sub(r"\.+\s*$", "", cleaned).strip()
+        # Strip a single trailing semicolon only if there are no internal semicolons
+        if cleaned.endswith(";") and cleaned.count(";") == 1:
+            cleaned = cleaned[:-1].strip()
+        return cleaned
+
+    @staticmethod
+    def _sanitize_parser_error(raw_msg: str) -> str:
+        """Remove ANSI escape codes and internal parser class names from error messages."""
+        no_ansi = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw_msg)
+        no_classes = re.sub(r"<class '[^']+'>", "expression", no_ansi)
+        first_line = no_classes.strip().splitlines()[0] if no_classes.strip() else ""
+        if not first_line:
+            return "The generated SQL query has a syntax error."
+        return f"SQL syntax issue: {first_line[:200]}"
+
     def validate(
         self,
         sql: str,
@@ -136,7 +161,13 @@ class SQLSecurityValidator:
                 error_message="SQL query cannot be empty.",
             )
 
-        trimmed = sql.strip()
+        trimmed = self._normalize_sql_input(sql)
+        if not trimmed:
+            return SQLValidationResult(
+                is_valid=False,
+                category=SQLValidationCategory.SYNTAX_ERROR,
+                error_message="SQL query cannot be empty.",
+            )
         if len(trimmed) > self.max_sql_length:
             return SQLValidationResult(
                 is_valid=False,
@@ -150,16 +181,18 @@ class SQLSecurityValidator:
         try:
             parsed_expressions = sqlglot.parse(trimmed, read="duckdb")
         except ParseError as pe:
+            logger.warning("SQLGlot parse error: %s", pe)
             return SQLValidationResult(
                 is_valid=False,
                 category=SQLValidationCategory.SYNTAX_ERROR,
-                error_message=f"SQL syntax error: {pe}",
+                error_message=self._sanitize_parser_error(str(pe)),
             )
         except Exception as e:
+            logger.warning("SQL parser exception: %s", e)
             return SQLValidationResult(
                 is_valid=False,
                 category=SQLValidationCategory.SYNTAX_ERROR,
-                error_message=f"Malformed SQL query: {e}",
+                error_message=self._sanitize_parser_error(str(e)),
             )
 
         if not parsed_expressions or parsed_expressions[0] is None:

@@ -97,6 +97,40 @@ def ground_question_in_schema(
             ),
         )
 
+    # 1b. Check correlation / relationship queries for numeric operands
+    is_corr_query = bool(re.search(r"\b(correlation|correlated|correlate)\b", clean_q)) or bool(
+        re.search(r"\brelationship\s+between\b", clean_q)
+    )
+    if is_corr_query:
+        matched_cols = [
+            col.name
+            for col in context.columns
+            if re.search(r"\b" + re.escape(col.name.lower().replace("_", " ")) + r"\b", clean_q)
+            or re.search(r"\b" + re.escape(col.name.lower()) + r"\b", clean_q)
+        ]
+        matched_numeric = [c for c in matched_cols if c in numeric_cols]
+        matched_non_numeric = [c for c in matched_cols if c not in numeric_cols]
+        if len(matched_numeric) < 2:
+            num_cols_msg = ", ".join(numeric_cols)
+            if matched_non_numeric:
+                reason = (
+                    f"Correlation requires two numeric columns, but non-numeric column(s) "
+                    f"({', '.join(matched_non_numeric)}) were specified."
+                )
+            else:
+                reason = "Correlation analysis requires two numeric columns."
+            return GroundingAnalysis(
+                is_grounded=False,
+                ambiguity_detected=True,
+                ambiguity_type=ClarificationType.MISSING_TARGET_METRIC.value,
+                ambiguity_reason=reason,
+                referenced_columns=matched_cols,
+                missing_columns=[],
+                candidate_metrics=numeric_cols,
+                candidate_dimensions=categorical_cols,
+                suggested_clarification=(f"{reason} Available numeric columns: {num_cols_msg}."),
+            )
+
     # 2. Check for subjective ranking / superlatives without metric criteria
     for pat in SUBJECTIVE_PATTERNS:
         if re.search(pat, clean_q):

@@ -161,6 +161,22 @@ def verify_intent_consistency(
                         mismatched_aggregation="COUNT/COUNT vs AVG/SUM",
                     )
 
+    # 6b. Check correlation / relationship queries
+    if any(k in q_lower for k in ("correlation", "correlated")) or (
+        "relationship between" in q_lower and not list(ast.find_all(exp.Group))
+    ):
+        has_corr = bool(list(ast.find_all(exp.Corr))) or ("CORR" in aggregations_in_sql)
+        if not has_corr:
+            return IntentConsistencyResult(
+                status=IntentConsistencyStatus.CONTRADICTED,
+                reason_code="CORRELATION_MISMATCH",
+                details=(
+                    "Question requested correlation or relationship analysis, "
+                    "but executed SQL did not compute CORR()."
+                ),
+                mismatched_aggregation="CORR vs non-correlation query",
+            )
+
     # 7. Check filter direction: detect explicit polarity mismatches in string literals
     # e.g., question mentions "North" only, but SQL has WHERE region = 'South'
     where_nodes = list(ast.find_all(exp.Where))
