@@ -54,3 +54,32 @@ class MessageResponse(BaseModel):
 
     message: str
     status: str = "ok"
+
+
+class AuthProvidersResponse(BaseModel):
+    """Public capability flags for supported authentication providers."""
+
+    google_enabled: bool
+
+
+class GoogleLinkStatusResponse(BaseModel):
+    """Authenticated user's Google connection status."""
+
+    google_connected: bool
+    has_password: bool
+
+
+class GoogleLinkInitRequest(BaseModel):
+    """Request to initiate explicit Google account linking."""
+
+    password: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Current password confirmation required when account has a password.",
+    )
+
+
+class GoogleLinkInitResponse(BaseModel):
+    """Response containing the Google authorization URL for explicit linking."""
+
+    authorization_url: str

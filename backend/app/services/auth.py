@@ -109,7 +109,9 @@ class AuthService:
                 detail="Account is inactive.",
             )
 
-        if not verify_password(password, user.password_hash):
+        if user.password_hash is None or not verify_password(password, user.password_hash):
+            if user.password_hash is None:
+                dummy_verify_password(password)
             user.failed_login_attempts += 1
             if user.failed_login_attempts >= self.settings.max_login_attempts:
                 user.locked_until = now + timedelta(minutes=self.settings.lockout_duration_minutes)
