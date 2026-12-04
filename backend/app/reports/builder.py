@@ -24,7 +24,7 @@ from app.reports.contracts import (
     ScalarMetricBlock,
     VerifiedFindingBlock,
 )
-from app.reports.formatter import format_semantic_value, infer_metric_kind
+from app.reports.formatter import MetricSemanticKind, format_semantic_value, infer_metric_kind
 
 
 def _is_internal_diagnostic(text: str) -> bool:
@@ -35,12 +35,102 @@ def _is_internal_diagnostic(text: str) -> bool:
         or low.startswith("claimed scalar metric matches")
         or low.startswith("returned row count")
         or low.startswith("dataset row count")
-        or low.startswith("verified ")
     )
 
 
 def _humanize_col(name: str) -> str:
     return name.replace("_", " ").strip()
+
+
+def _capitalize_sentence(text: str) -> str:
+    s = text.strip()
+    if not s:
+        return s
+    return s[0].upper() + s[1:]
+
+
+def _derive_chart_title(
+    question: str,
+    columns: list[dict[str, Any]],
+    rows: list[list[Any]],
+) -> str:
+    """Derive a clean, descriptive chart title from analytical metadata."""
+    col_names = [str(c.get("name", f"col_{i}")) for i, c in enumerate(columns)]
+    if col_names == ["column_name", "missing_count", "missing_percentage"]:
+        return "Missing Values by Column (%)"
+    if len(col_names) == 2:
+        dim = _humanize_col(col_names[0]).capitalize()
+        metric = _humanize_col(col_names[1]).capitalize()
+        q_low = question.lower()
+        if "top " in q_low or "highest" in q_low or "largest" in q_low:
+            if dim.lower() == "name":
+                return f"Top {len(rows)} by {metric}"
+            return f"Top {len(rows)} {dim} by {metric}"
+        return f"{metric} by {dim}"
+    clean_q = question.strip().rstrip("?.").strip()
+    return clean_q[:80] if clean_q else "Analytical Visualization"
+
+
+def _classify_summary_candidate(
+    columns: list[dict[str, Any]],
+    rows: list[list[Any]],
+    finding_text: str,
+) -> tuple[int, str]:
+    """Rank verified findings by informational relevance and format concise summary bullet."""
+    col_names = [str(c.get("name", f"col_{i}")) for i, c in enumerate(columns)]
+    col_types = [str(c.get("type", "")) for c in columns]
+
+    if col_names == ["column_name", "missing_count", "missing_percentage"]:
+        return (80, f"- Data quality: {finding_text}")
+
+    if len(rows) == 1 and len(columns) == 2 and any("corr" in c.lower() for c in col_names):
+        return (70, f"- Relationship: {finding_text}")
+
+    if len(rows) == 1 and len(columns) == 1:
+        c_norm = col_names[0].lower().replace("_", "").replace(" ", "").replace("()", "")
+        if c_norm in ("count*", "countstar", "count", "totalrecords", "totalpassengerrecords"):
+            return (10, f"- Dataset size: {finding_text}")
+        kind = infer_metric_kind(col_names[0], col_types[0], [rows[0][0]])
+        if kind in (MetricSemanticKind.PROPORTION, MetricSemanticKind.PERCENTAGE):
+            label = _humanize_col(col_names[0]).capitalize()
+            if finding_text.lower().startswith(label.lower()):
+                return (90, f"- {finding_text}")
+            return (90, f"- Overall {_humanize_col(col_names[0]).lower()}: {finding_text}")
+        label = _humanize_col(col_names[0]).capitalize()
+        if finding_text.lower().startswith(label.lower()):
+            return (50, f"- {finding_text}")
+        return (50, f"- {label}: {finding_text}")
+
+    if len(columns) == 2 and len(rows) >= 2:
+        metric_vals = [r[1] for r in rows if len(r) > 1]
+        kind = infer_metric_kind(col_names[1], col_types[1], metric_vals)
+        max_label_len = max((len(str(r[0] or "")) for r in rows[:10]), default=0)
+        if kind in (MetricSemanticKind.PROPORTION, MetricSemanticKind.PERCENTAGE):
+            return (
+                100,
+                f"- {_humanize_col(col_names[1]).capitalize()} by "
+                f"{_humanize_col(col_names[0]).lower()}: {finding_text}",
+            )
+        if len(rows) > 6 or max_label_len > 22:
+            sorted_rows = sorted(
+                rows,
+                key=lambda r: float(r[1]) if isinstance(r[1], (int, float)) else 0.0,
+                reverse=True,
+            )
+            top_dim = _format_dimension_val(col_names[0], sorted_rows[0][0])
+            top_val = format_semantic_value(sorted_rows[0][1], kind, max_decimals=2)
+            return (
+                40,
+                f"- Top {_humanize_col(col_names[1]).lower()}: {top_dim} led at {top_val} "
+                f"across {len(rows)} ranked records.",
+            )
+        return (
+            60,
+            f"- {_humanize_col(col_names[1]).capitalize()} by "
+            f"{_humanize_col(col_names[0]).lower()}: {finding_text}",
+        )
+
+    return (50, f"- {finding_text}")
 
 
 def _format_dimension_val(dim_name: str, val: Any) -> str:
@@ -119,21 +209,31 @@ def _summarize_analytical_run(
             sec_dim = _format_dimension_val(dim_name, sorted_rows[1][0])
             sec_val = format_semantic_value(sorted_rows[1][1], kind, max_decimals=2)
             if top_val == sec_val:
-                return (
+                return _capitalize_sentence(
                     f"{top_dim} and {sec_dim} have approximately the same "
                     f"{_humanize_col(metric_name).lower()} at {top_val}."
                 )
-            return (
+            return _capitalize_sentence(
                 f"{top_dim} has the higher {_humanize_col(metric_name).lower()} at {top_val}, "
                 f"compared to {sec_dim} at {sec_val}."
+            )
+        if len(sorted_rows) <= 5:
+            rest = ", ".join(
+                f"{_format_dimension_val(dim_name, r[0])} ({format_semantic_value(r[1], kind, 2)})"
+                for r in sorted_rows[1:]
+            )
+            return _capitalize_sentence(
+                f"{top_dim} leads {_humanize_col(metric_name).lower()} at {top_val}, "
+                f"followed by {rest}."
             )
         rest = ", ".join(
             f"{_format_dimension_val(dim_name, r[0])} ({format_semantic_value(r[1], kind, 2)})"
             for r in sorted_rows[1:4]
         )
-        return (
+        return _capitalize_sentence(
             f"{top_dim} leads {_humanize_col(metric_name).lower()} at {top_val}, "
-            f"followed by {rest}."
+            f"followed by {rest}, among {len(sorted_rows)} returned records "
+            "(full ranking shown in the table)."
         )
 
     row_word = "record" if len(rows) == 1 else "records"
@@ -226,7 +326,7 @@ class ReportBuilder:
         sections: list[ReportSection] = []
         all_limitations: list[LimitationNoticeBlock] = []
         all_evidence: list[EvidenceReferenceBlock] = []
-        summary_points: list[str] = []
+        summary_candidates: list[tuple[int, int, str]] = []  # (priority, order, bullet)
 
         for sec_idx, run in enumerate(bounded_runs):
             if run.status == "cancelled":
@@ -311,6 +411,7 @@ class ReportBuilder:
                     str(c.get("claim_text") or c.get("explanation") or "").strip()
                     for c in verified_claim_objs
                     if (c.get("claim_text") or "").strip()
+                    and not _is_internal_diagnostic(str(c.get("claim_text") or "").strip())
                 ]
                 if explicit_texts:
                     for c_obj, c_txt in zip(verified_claim_objs, explicit_texts, strict=False):
@@ -326,11 +427,10 @@ class ReportBuilder:
                                 source_run_id=run.request_id,
                             )
                         )
-                    summary_txt = (
-                        finding_sentence
-                        if _is_internal_diagnostic(explicit_texts[0])
-                        else explicit_texts[0]
-                    )
+                    if _is_internal_diagnostic(explicit_texts[0]):
+                        prio, bullet = _classify_summary_candidate(columns, rows, finding_sentence)
+                    else:
+                        prio, bullet = (85, f"- {explicit_texts[0]}")
                 else:
                     section_blocks.append(
                         VerifiedFindingBlock(
@@ -340,14 +440,10 @@ class ReportBuilder:
                             source_run_id=run.request_id,
                         )
                     )
-                    summary_txt = finding_sentence
+                    prio, bullet = _classify_summary_candidate(columns, rows, finding_sentence)
 
-                if (
-                    len(summary_points) < 5
-                    and summary_txt not in summary_points
-                    and (rows or explicit_texts)
-                ):
-                    summary_points.append(summary_txt)
+                if rows or explicit_texts:
+                    summary_candidates.append((prio, sec_idx, bullet))
             else:
                 ver_label = ver_status.replace("_", " ")
                 section_blocks.append(
@@ -401,7 +497,7 @@ class ReportBuilder:
                 # Add ChartBlock for chart-eligible multi-row results
                 if not (len(rows) == 1 and len(columns) == 1):
                     chart_blk = ChartBuilder.build_chart_block(
-                        title=run.question[:80],
+                        title=_derive_chart_title(run.question, columns, rows),
                         columns=columns,
                         rows=rows,
                         evidence_fingerprint=ev_payload.get("result_fingerprint"),
@@ -443,11 +539,21 @@ class ReportBuilder:
                 )
             )
 
-        # 3. Executive Summary strictly from verified analytical findings
-        if summary_points:
+        # 3. Executive Summary strictly from verified analytical findings, prioritized by relevance
+        if summary_candidates:
+            # Exclude low-priority dataset row-count repetition if >=2 higher-value findings exist
+            high_value = [c for c in summary_candidates if c[0] > 10]
+            pool = high_value if len(high_value) >= 2 else summary_candidates
+            ordered = sorted(pool, key=lambda item: (-item[0], item[1]))
+            chosen_bullets: list[str] = []
+            for _, _, b in ordered:
+                if b not in chosen_bullets:
+                    chosen_bullets.append(b)
+                if len(chosen_bullets) >= 5:
+                    break
             exec_summary = (
-                f"The {dataset.name} dataset contains {dataset.row_count or 0:,} records across "
-                f"{dataset.column_count or 0} columns. " + " ".join(summary_points)
+                f"Key verified analytical findings for the {dataset.name} dataset:\n"
+                + "\n".join(chosen_bullets)
             )
         else:
             exec_summary = (
