@@ -10,7 +10,7 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,7 +44,11 @@ class Settings(BaseSettings):
     postgres_port: int = Field(default=5433, description="PostgreSQL port.")
     postgres_db: str = Field(default="analytiq_db", description="PostgreSQL database name.")
     postgres_user: str = Field(default="analytiq", description="PostgreSQL username.")
-    postgres_password: str = Field(default="", description="PostgreSQL password.")
+    postgres_password: str = Field(
+        default="",
+        repr=False,
+        description="PostgreSQL password.",
+    )
 
     @property
     def database_url(self) -> str:
@@ -87,11 +91,23 @@ class Settings(BaseSettings):
         return (Path(__file__).resolve().parents[3] / "storage").resolve()
 
     # ------------------------------------------------------------------
-    # CORS
+    # CORS, Trusted Hosts & Security Headers
     # ------------------------------------------------------------------
     cors_origins: list[str] = Field(
         default=["http://localhost:3000", "http://127.0.0.1:3000"],
         description="Allowed CORS origins (comma-separated string or JSON list).",
+    )
+    trusted_hosts: list[str] = Field(
+        default=["localhost", "127.0.0.1", "testserver"],
+        description="Allowed Host header values for TrustedHostMiddleware.",
+    )
+    enable_api_docs: bool = Field(
+        default=False,
+        description="Explicitly expose OpenAPI /docs in production environments.",
+    )
+    rate_limit_enabled: bool = Field(
+        default=True,
+        description="Enable in-process sliding-window rate limiting on sensitive endpoints.",
     )
 
     # ------------------------------------------------------------------
@@ -244,10 +260,10 @@ class Settings(BaseSettings):
             raise ValueError(f"Unsupported LLM provider '{value}'. Must be 'ollama' or 'mock'.")
         return provider
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "trusted_hosts", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
-        """Accept a JSON list string, a comma-separated string, or a list of origins."""
+        """Accept a JSON list string, a comma-separated string, or a list of origins/hosts."""
         if isinstance(value, str):
             stripped = value.strip()
             if not stripped:
@@ -258,6 +274,24 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return [str(v) for v in value]
         return []
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        """Fail fast on insecure settings when running in production mode."""
+        if self.environment == "production":
+            if self.debug:
+                raise ValueError("DEBUG must be False in production environment.")
+            if not self.postgres_password.strip():
+                raise ValueError("POSTGRES_PASSWORD must be configured in production.")
+            if not self.cookie_secure:
+                raise ValueError("COOKIE_SECURE must be True in production (HTTPS required).")
+            if self.llm_provider == "mock":
+                raise ValueError("LLM_PROVIDER cannot be 'mock' in production.")
+            if not self.cors_origins or any(o.strip() == "*" for o in self.cors_origins):
+                raise ValueError("CORS_ORIGINS must be explicit (no wildcard '*') in production.")
+            if not self.trusted_hosts or any(h.strip() == "*" for h in self.trusted_hosts):
+                raise ValueError("TRUSTED_HOSTS must be explicit (no wildcard '*') in production.")
+        return self
 
     # ------------------------------------------------------------------
     # Logging
