@@ -8,6 +8,10 @@ import re
 
 from app.analysis.contracts import DatasetAnalyticalContext
 from app.orchestration.contracts import ClarificationType
+from app.orchestration.semantic_classifier import (
+    ColumnSemanticRole,
+    classify_column_semantics,
+)
 from app.orchestration.state import GroundingAnalysis
 
 # Terms indicating subjective comparisons without criteria
@@ -60,6 +64,15 @@ def ground_question_in_schema(
         )
         or col.logical_type in ("integer", "float", "number")
     ]
+    # Filter out identifiers and categorical codes for default metric suggestions
+    meaningful_metrics = [
+        col.name
+        for col in context.columns
+        if col.name in numeric_cols
+        and classify_column_semantics(col, context.row_count)
+        not in (ColumnSemanticRole.IDENTIFIER, ColumnSemanticRole.CATEGORICAL_CODE)
+    ]
+    preferred_metrics = meaningful_metrics or numeric_cols
     date_cols = [
         col.name
         for col in context.columns
@@ -80,7 +93,7 @@ def ground_question_in_schema(
         )
     )
     if has_avg_request:
-        num_cols_msg = ", ".join(numeric_cols)
+        num_cols_msg = ", ".join(preferred_metrics)
         return GroundingAnalysis(
             is_grounded=False,
             ambiguity_detected=True,
@@ -90,10 +103,10 @@ def ground_question_in_schema(
             ),
             referenced_columns=[],
             missing_columns=[],
-            candidate_metrics=numeric_cols,
+            candidate_metrics=preferred_metrics,
             candidate_dimensions=categorical_cols,
             suggested_clarification=(
-                f"Please specify which metric to average. Available columns: {num_cols_msg}."
+                f"Please specify which metric to measure. Suggested metrics: {num_cols_msg}."
             ),
         )
 
