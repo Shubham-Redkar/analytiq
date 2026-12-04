@@ -251,9 +251,14 @@ class DatasetParser:
                     )
 
                 for info in infolist:
+                    fname_lower = info.filename.lower()
                     if info.filename.startswith(("/", "\\")) or ".." in info.filename:
                         raise ParseValidationError(
                             "Excel archive contains illegal member path traversal."
+                        )
+                    if "vbaproject.bin" in fname_lower or "externallinks/" in fname_lower:
+                        raise ParseValidationError(
+                            "Excel workbooks with macros or external links are prohibited."
                         )
         except ParseValidationError:
             raise
