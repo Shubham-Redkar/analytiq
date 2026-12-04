@@ -19,6 +19,7 @@ from app.reports.contracts import (
 )
 from app.reports.formatter import MetricSemanticKind, format_semantic_value, infer_metric_kind
 from reportlab.graphics.charts.barcharts import HorizontalBarChart, VerticalBarChart
+from reportlab.graphics.charts.linecharts import HorizontalLineChart
 from reportlab.graphics.shapes import Drawing
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -70,16 +71,23 @@ def _truncate_axis_label(val: Any, max_len: int = 20) -> str:
     return s if len(s) <= max_len else s[: max_len - 1] + "…"
 
 
+def _format_chart_category(x_axis_key: str, val: Any, max_len: int = 22) -> str:
+    s = str(val if val is not None else "")
+    if x_axis_key.lower() in ("pclass", "class", "passenger_class") and s in ("1", "2", "3"):
+        s = f"Class {s}"
+    return _truncate_axis_label(s, max_len=max_len)
+
+
 def _render_reportlab_chart(blk: ChartBlock) -> Drawing | None:
-    """Render a deterministic static bar/horizontal-bar chart from ChartBlock data."""
+    """Render a deterministic static bar, horizontal-bar, or line chart from ChartBlock data."""
     spec = blk.spec
     if not spec.data or not spec.x_axis_key or not spec.y_axis_key:
         return None
-    if spec.chart_type not in (ChartType.BAR, ChartType.HORIZONTAL_BAR):
+    if spec.chart_type not in (ChartType.BAR, ChartType.HORIZONTAL_BAR, ChartType.LINE):
         return None
 
     rows = spec.data[:12]  # Bound bars for readability
-    labels = [_truncate_axis_label(r.get(spec.x_axis_key, ""), 22) for r in rows]
+    labels = [_format_chart_category(spec.x_axis_key, r.get(spec.x_axis_key, ""), 22) for r in rows]
     raw_vals: list[float] = []
     for r in rows:
         v = r.get(spec.y_axis_key)
@@ -123,6 +131,28 @@ def _render_reportlab_chart(blk: ChartBlock) -> Drawing | None:
         chart.bars[0].fillColor = colors.HexColor("#3B82F6")
         chart.bars[0].strokeColor = colors.HexColor("#2563EB")
         drawing.add(chart)
+        return drawing
+
+    if spec.chart_type == ChartType.LINE:
+        line_chart = HorizontalLineChart()
+        line_chart.x = 45
+        line_chart.y = 30
+        line_chart.width = 400
+        line_chart.height = 125
+        line_chart.data = [plot_vals]
+        line_chart.categoryAxis.categoryNames = labels
+        line_chart.categoryAxis.labels.fontSize = 7
+        line_chart.categoryAxis.labels.fontName = "Helvetica"
+        line_chart.valueAxis.valueMin = 0.0 if min_val >= 0 else min_val
+        line_chart.valueAxis.valueMax = (
+            100.0 if (is_prop or is_pct) and max_val <= 100.0 else max(max_val * 1.15, 1.0)
+        )
+        line_chart.valueAxis.labels.fontSize = 7
+        if is_prop or is_pct:
+            line_chart.valueAxis.labelTextFormat = "%.0f%%"
+        line_chart.lines[0].strokeColor = colors.HexColor("#2563EB")
+        line_chart.lines[0].strokeWidth = 2
+        drawing.add(line_chart)
         return drawing
 
     chart = VerticalBarChart()
@@ -284,6 +314,45 @@ class PDFExporter:
             textColor=colors.HexColor("#27272A"),
         )
 
+        sql_style = ParagraphStyle(
+            "EvidenceSQL",
+            parent=styles["Normal"],
+            fontName="Courier",
+            fontSize=7.5,
+            leading=10,
+            textColor=colors.HexColor("#3F3F46"),
+            leftIndent=8,
+            spaceAfter=6,
+            wordWrap="CJK",
+        )
+
+        ev_header_style = ParagraphStyle(
+            "EvidenceHeader",
+            parent=body_style,
+            keepWithNext=True,
+            spaceAfter=2,
+        )
+
+        chart_caption_style = ParagraphStyle(
+            "ChartCaption",
+            parent=styles["Normal"],
+            fontName="Helvetica-Bold",
+            fontSize=9,
+            leading=12,
+            textColor=colors.HexColor("#27272A"),
+            spaceBefore=4,
+            spaceAfter=2,
+            keepWithNext=True,
+        )
+
+        bullet_style = ParagraphStyle(
+            "SummaryBullet",
+            parent=body_style,
+            leftIndent=14,
+            firstLineIndent=-8,
+            spaceAfter=3,
+        )
+
         story: list[Any] = []
 
         # A. Header Banner & Title
@@ -330,7 +399,14 @@ class PDFExporter:
 
         # C. Executive Summary
         story.append(Paragraph("Executive Summary", h1_style))
-        story.append(Paragraph(xml_escape(doc.executive_summary), body_style))
+        for raw_line in doc.executive_summary.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("- "):
+                story.append(Paragraph(f"• {xml_escape(line[2:])}", bullet_style))
+            else:
+                story.append(Paragraph(xml_escape(line), body_style))
         story.append(Spacer(1, 6))
 
         # Separate findings vs notes
@@ -351,6 +427,9 @@ class PDFExporter:
             sec_header = Paragraph(xml_escape(sec.title), h2_style)
             lead_elements: list[Any] = [sec_header]
             trailing_elements: list[Any] = []
+            has_scalar_card = any(isinstance(b, ScalarMetricBlock) for b in sec.blocks)
+            compact_table_rows = 0
+            has_chart = False
 
             for blk in sec.blocks:
                 if isinstance(blk, HeadingBlock):
@@ -371,18 +450,45 @@ class PDFExporter:
                     text = f"<b>Limitation:</b> {xml_escape(blk.notice_text)}"
                     trailing_elements.append(Paragraph(text, limitation_style))
                 elif isinstance(blk, ChartBlock):
+                    has_chart = True
+                    chart_title = blk.spec.title or sec.title
+                    caption = f"{chart_title} — Visualization"
                     try:
                         drawing = _render_reportlab_chart(blk)
                         if drawing is not None:
-                            trailing_elements.append(Spacer(1, 4))
-                            trailing_elements.append(drawing)
-                            trailing_elements.append(Spacer(1, 6))
+                            chart_group = KeepTogether(
+                                [
+                                    Paragraph(xml_escape(caption), chart_caption_style),
+                                    drawing,
+                                    Spacer(1, 6),
+                                ]
+                            )
+                            trailing_elements.append(chart_group)
+                        else:
+                            trailing_elements.append(
+                                Paragraph(
+                                    "<i>Visualization could not be rendered for this result shape; "
+                                    "see the tabular results above.</i>",
+                                    meta_style,
+                                )
+                            )
                     except Exception as chart_err:
                         logging.getLogger(__name__).warning(
                             "Skipping PDF chart rendering fallback: %s", chart_err
                         )
+                        trailing_elements.append(
+                            Paragraph(
+                                "<i>Visualization could not be rendered; "
+                                "see tabular results above.</i>",
+                                meta_style,
+                            )
+                        )
                 elif isinstance(blk, ResultTableBlock):
-                    headers = [c.name for c in blk.columns]
+                    # Avoid repeating a 1x1 table when a ScalarMetricBlock already presents it
+                    if has_scalar_card and len(blk.rows) == 1 and len(blk.columns) == 1:
+                        continue
+                    compact_table_rows = len(blk.rows)
+                    headers = [c.name.replace("_", " ").strip().capitalize() for c in blk.columns]
                     col_kinds = [
                         infer_metric_kind(
                             c.name,
@@ -455,10 +561,13 @@ class PDFExporter:
                         )
                         trailing_elements.append(Paragraph(trunc_msg, meta_style))
 
-            # Keep heading together with its lead explanation so headings are never stranded
-            story.append(KeepTogether(lead_elements))
-            for el in trailing_elements:
-                story.append(el)
+            # Keep compact finding + table + chart together so charts stay with their findings
+            if compact_table_rows <= 6 and (has_chart or compact_table_rows > 0):
+                story.append(KeepTogether(lead_elements + trailing_elements))
+            else:
+                story.append(KeepTogether(lead_elements))
+                for el in trailing_elements:
+                    story.append(el)
             story.append(Spacer(1, 10))
 
         # E. Analysis Notes (Clarifications, Unsupported, Failed)
@@ -485,22 +594,28 @@ class PDFExporter:
         if doc.evidence_appendix:
             story.append(Paragraph("Evidence Appendix", h1_style))
             for ev in doc.evidence_appendix:
-                fp_short = ev.result_fingerprint[:12] if ev.result_fingerprint else "None"
+                fp_full = ev.result_fingerprint if ev.result_fingerprint else "None"
                 v_stat = xml_escape(str(ev.verification_status or "unverified"))
                 ev_text = (
                     f"<b>Request:</b> {xml_escape(ev.request_id)} &nbsp;|&nbsp; "
                     f"<b>Verification:</b> {v_stat} &nbsp;|&nbsp; "
-                    f"<b>Fingerprint:</b> <code>{xml_escape(fp_short)}</code>"
+                    f"<b>Fingerprint:</b> <code>{xml_escape(fp_full)}</code>"
                 )
-                ev_elems: list[Any] = [Paragraph(ev_text, body_style)]
+                story.append(Paragraph(ev_text, ev_header_style))
                 if ev.executed_sql:
-                    ev_elems.append(
+                    story.append(
                         Paragraph(
-                            f"<i>SQL:</i> <code>{xml_escape(ev.executed_sql[:300])}</code>",
+                            f"<b>SQL:</b> {xml_escape(ev.executed_sql)}",
+                            sql_style,
+                        )
+                    )
+                else:
+                    story.append(
+                        Paragraph(
+                            "<i>SQL: Original execution SQL evidence is unavailable.</i>",
                             meta_style,
                         )
                     )
-                story.append(KeepTogether(ev_elems))
 
         pdf.build(story, onFirstPage=draw_page_decorations, onLaterPages=draw_page_decorations)
         return buffer.getvalue()

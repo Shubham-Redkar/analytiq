@@ -42,16 +42,38 @@ class ChartBuilder:
                 for n in ["date", "time", "timestamp", "year", "month", "quarter", "day"]
             ):
                 return ChartType.LINE
-            # Scatter if both continuous/numeric metrics
-            num_types = ["INT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "REAL"]
+            # Scatter for continuous numeric pairs (not discrete integer groups/codes)
+            int_types = ["INT", "BIGINT", "SMALLINT", "TINYINT"]
+            float_types = ["FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "REAL"]
+            num_types = int_types + float_types
             metric_type = str(columns[1].get("type", "")).upper()
+            discrete_dim_tokens = (
+                "id",
+                "key",
+                "pclass",
+                "class",
+                "code",
+                "tier",
+                "level",
+                "grade",
+                "rating",
+                "group",
+                "bucket",
+                "category",
+                "status",
+                "type",
+            )
+            dim_is_int_only = any(t in dim_type for t in int_types) and not any(
+                t in dim_type for t in float_types
+            )
             if any(t in dim_type for t in num_types) and any(t in metric_type for t in num_types):
                 if row_count == 1 and (
                     "corr" in dim_name or "corr" in str(columns[1].get("name", "")).lower()
                 ):
                     return ChartType.KPI_CARD
-                # If neither is named id or key, scatter
-                if not any(k in dim_name for k in ["id", "key", "pclass"]):
+                if not any(k in dim_name for k in discrete_dim_tokens) and not (
+                    dim_is_int_only and row_count <= 20
+                ):
                     return ChartType.SCATTER
             max_label_len = max((len(str(r[0] or "")) for r in rows[:25]), default=0)
             if max_label_len > 15:
