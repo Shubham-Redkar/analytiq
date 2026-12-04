@@ -14,6 +14,11 @@ import {
 } from "recharts";
 import type { AnalyticalResultColumn } from "../../lib/analysis-types";
 import { recommendChart, type ChartRecommendation } from "../../lib/chart-recommender";
+import {
+  formatAxisTick,
+  formatSemanticMetricValue,
+  type MetricSemanticKind,
+} from "../../lib/metric-formatter";
 import { formatDisplayHeader } from "../../lib/suggested-questions";
 
 interface ChartContainerProps {
@@ -22,14 +27,6 @@ interface ChartContainerProps {
   returnedRowCount: number;
   truncated?: boolean;
   question?: string;
-}
-
-/** Format a numeric value for display on the chart axis / tooltip. */
-function formatMetricValue(value: number, isProportion: boolean): string {
-  if (isProportion) {
-    return `${(value * 100).toFixed(1)}%`;
-  }
-  return value.toLocaleString(undefined, { maximumFractionDigits: 4 });
 }
 
 /** Truncate label with ellipsis for y-axis rendering without overlapping. */
@@ -90,25 +87,27 @@ export function ChartContainer({
   // 1. Single scalar metric display
   if (rec.type === "metric") {
     const val = rows[0]?.[0];
+    const kind: MetricSemanticKind = rec.metricKind ?? "decimal";
+    const formattedScalar = formatSemanticMetricValue(val, kind, { maxDecimals: 4 });
     return (
       <div className="p-6 border rounded-xl bg-card text-center my-3 max-w-sm mx-auto shadow-xs">
         <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider block mb-1">
           {formatDisplayHeader(rec.title)}
         </span>
         <span className="text-3xl font-bold tracking-tight text-foreground font-mono">
-          {typeof val === "number"
-            ? val.toLocaleString(undefined, { maximumFractionDigits: 4 })
-            : String(val)}
+          {formattedScalar || String(val ?? "")}
         </span>
       </div>
     );
   }
 
   const isProportion = rec.metricIsProportion ?? false;
+  const metricKind: MetricSemanticKind =
+    rec.metricKind ?? (isProportion ? "proportion" : "decimal");
   const isHorizontal = rec.type === "horizontal-bar";
   const dimLabel = rec.dimensionColumn ? formatDisplayHeader(rec.dimensionColumn) : "";
   const metricLabel = rec.metricColumn ? formatDisplayHeader(rec.metricColumn) : "";
-  const chartTitle = `${metricLabel} by ${dimLabel}`;
+  const chartTitle = rec.title || `${metricLabel} by ${dimLabel}`;
 
   // Dynamic height for horizontal bar charts to prevent overlapping bars
   const chartHeight = isHorizontal ? Math.max(260, chartData.length * 48 + 70) : 280;
@@ -135,14 +134,21 @@ export function ChartContainer({
               />
               <YAxis
                 tick={{ fontSize: 11 }}
-                tickFormatter={isProportion ? (v: number) => `${(v * 100).toFixed(0)}%` : undefined}
-                domain={isProportion ? [0, 1] : [0, "auto"]}
+                tickFormatter={(v: number) => formatAxisTick(v, metricKind)}
+                domain={
+                  metricKind === "proportion"
+                    ? [0, 1]
+                    : metricKind === "percentage"
+                      ? [0, 100]
+                      : [0, "auto"]
+                }
               />
               <Tooltip
                 formatter={(value) => [
-                  formatMetricValue(
+                  formatSemanticMetricValue(
                     typeof value === "number" ? value : Number(value) || 0,
-                    isProportion
+                    metricKind,
+                    { maxDecimals: 4 }
                   ),
                   metricLabel,
                 ]}
@@ -181,12 +187,14 @@ export function ChartContainer({
                   <XAxis
                     type="number"
                     tick={{ fontSize: 11 }}
-                    tickFormatter={
-                      isProportion
-                        ? (v: number) => `${(v * 100).toFixed(0)}%`
-                        : (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(1)}k` : String(v))
+                    tickFormatter={(v: number) => formatAxisTick(v, metricKind)}
+                    domain={
+                      metricKind === "proportion"
+                        ? [0, 1]
+                        : metricKind === "percentage"
+                          ? [0, 100]
+                          : [0, "auto"]
                     }
-                    domain={isProportion ? [0, 1] : [0, "auto"]}
                   />
                   <YAxis
                     dataKey={`${rec.dimensionColumn!}_display`}
@@ -205,18 +213,23 @@ export function ChartContainer({
                   />
                   <YAxis
                     tick={{ fontSize: 11 }}
-                    tickFormatter={
-                      isProportion ? (v: number) => `${(v * 100).toFixed(0)}%` : undefined
+                    tickFormatter={(v: number) => formatAxisTick(v, metricKind)}
+                    domain={
+                      metricKind === "proportion"
+                        ? [0, 1]
+                        : metricKind === "percentage"
+                          ? [0, 100]
+                          : [0, "auto"]
                     }
-                    domain={isProportion ? [0, 1] : [0, "auto"]}
                   />
                 </>
               )}
               <Tooltip
                 formatter={(value) => [
-                  formatMetricValue(
+                  formatSemanticMetricValue(
                     typeof value === "number" ? value : Number(value) || 0,
-                    isProportion
+                    metricKind,
+                    { maxDecimals: 4 }
                   ),
                   metricLabel,
                 ]}

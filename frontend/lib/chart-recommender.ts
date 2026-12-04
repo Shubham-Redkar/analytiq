@@ -11,6 +11,8 @@
  */
 
 import type { AnalyticalResultColumn } from "./analysis-types";
+import { inferMetricKind, type MetricSemanticKind } from "./metric-formatter";
+import { formatDisplayHeader } from "./suggested-questions";
 
 export type ChartType = "metric" | "bar" | "horizontal-bar" | "line" | "pie" | "table";
 
@@ -23,6 +25,8 @@ export interface ChartRecommendation {
   isEligible: boolean;
   /** True when the metric values are proportions (0–1 range) → format as % */
   metricIsProportion?: boolean;
+  /** Semantic display kind for axes & tooltips */
+  metricKind?: MetricSemanticKind;
   reason?: string;
 }
 
@@ -179,11 +183,12 @@ export function recommendChart(
   ) {
     return {
       type: "horizontal-bar",
-      title: "Missing Values by Column (%)",
+      title: "Missing values by column (%)",
       dimensionColumn: "column_name",
       metricColumn: "missing_percentage",
       isEligible: true,
       metricIsProportion: false,
+      metricKind: "percentage",
     };
   }
 
@@ -198,10 +203,13 @@ export function recommendChart(
       colType.includes("float") ||
       colType.includes("double")
     ) {
+      const metricKind = inferMetricKind(col, [val]);
       return {
         type: "metric",
-        title: col.name,
+        title: formatDisplayHeader(col.name),
         metricColumn: col.name,
+        metricKind,
+        metricIsProportion: metricKind === "proportion",
         isEligible: true,
       };
     }
@@ -316,16 +324,33 @@ export function recommendChart(
     });
 
     const isHorizontal = maxLen > 15;
+    const metricColObj = metricIdx >= 0 ? columns[metricIdx] : { name: metricCol, type: "" };
+    const metricVals = metricIdx >= 0 ? rows.map((r) => r[metricIdx]) : [];
+    const metricKind = inferMetricKind(metricColObj, metricVals);
     const metricIsProportion =
-      metricIdx >= 0 ? detectProportion(columns[metricIdx], metricIdx, rows) : false;
+      metricKind === "proportion" ||
+      (metricIdx >= 0 ? detectProportion(columns[metricIdx], metricIdx, rows) : false);
+
+    // Build human-friendly chart title from grounded metric, dimension, and ranking intent
+    const cleanMetric = formatDisplayHeader(metricCol);
+    const cleanDim = formatDisplayHeader(dimCol).toLowerCase();
+    let title = `${cleanMetric} by ${cleanDim}`;
+    const topMatch = qLower.match(/\b(?:top|highest|largest|most)\s+(\d+|five|ten|three)\b/);
+    const botMatch = qLower.match(/\b(?:bottom|lowest|smallest|fewest)\s+(\d+|five|ten|three)\b/);
+    if (topMatch && rows.length <= 20) {
+      title = `Top ${rows.length} by ${cleanMetric.toLowerCase()}`;
+    } else if (botMatch && rows.length <= 20) {
+      title = `Bottom ${rows.length} by ${cleanMetric.toLowerCase()}`;
+    }
 
     return {
       type: isHorizontal ? "horizontal-bar" : "bar",
-      title: `${metricCol} by ${dimCol}`,
+      title,
       dimensionColumn: dimCol,
       metricColumn: metricCol,
       isEligible: true,
       metricIsProportion,
+      metricKind,
       reason: truncated ? "Chart displays returned top subset." : undefined,
     };
   }

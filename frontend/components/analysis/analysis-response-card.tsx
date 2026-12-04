@@ -17,7 +17,13 @@ import {
   RotateCcw,
 } from "lucide-react";
 import { recommendChart } from "../../lib/chart-recommender";
+import { formatSemanticMetricValue, inferMetricKind } from "../../lib/metric-formatter";
 import { formatColumnLabel, formatDisplayHeader } from "../../lib/suggested-questions";
+
+function capitalizeSentence(text: string): string {
+  if (!text) return text;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
 
 interface AnalysisResponseCardProps {
   response: WorkflowAnalysisResponse;
@@ -60,9 +66,10 @@ function buildHumanReadableInsight(response: WorkflowAnalysisResponse): string |
     const col = columns[0];
     const val = rows[0][0];
     const colNameLower = col.name.toLowerCase().replace(/[_\s\-()]/g, "");
+    const kind = inferMetricKind(col, [val]);
     const formatted =
       typeof val === "number"
-        ? val.toLocaleString(undefined, { maximumFractionDigits: 4 })
+        ? formatSemanticMetricValue(val, kind, { maxDecimals: 4 })
         : String(val);
 
     if (colNameLower === "count*" || colNameLower === "countstar" || colNameLower === "count") {
@@ -119,22 +126,15 @@ function buildHumanReadableInsight(response: WorkflowAnalysisResponse): string |
   if (columns.length === 2 && rows.length >= 2) {
     const dimCol = columns[0];
     const metricCol = columns[1];
-    const metricNameLower = metricCol.name.toLowerCase();
-    const isProportion =
-      metricNameLower.includes("rate") ||
-      metricNameLower.includes("ratio") ||
-      metricNameLower.includes("proportion") ||
-      metricNameLower.includes("pct") ||
-      metricNameLower.includes("percent") ||
-      metricNameLower.includes("share");
+    const metricKind = inferMetricKind(
+      metricCol,
+      rows.map((r) => r[1])
+    );
 
-    // Format metric values nicely
+    // Format metric values consistently
     const formatMetricVal = (v: unknown): string => {
       if (typeof v === "number") {
-        if (isProportion && v >= 0 && v <= 1) {
-          return `${(v * 100).toFixed(2)}%`;
-        }
-        return v.toLocaleString(undefined, { maximumFractionDigits: 2 });
+        return formatSemanticMetricValue(v, metricKind, { maxDecimals: 2 });
       }
       return String(v ?? "");
     };
@@ -171,9 +171,13 @@ function buildHumanReadableInsight(response: WorkflowAnalysisResponse): string |
       const secVal = formatMetricVal(second[1]);
 
       if (top[1] === second[1] || topVal === secVal) {
-        return `${topDim} and ${secDim} have approximately the same ${metricLabel.toLowerCase()} at ${topVal}.`;
+        return capitalizeSentence(
+          `${topDim} and ${secDim} have approximately the same ${metricLabel.toLowerCase()} at ${topVal}.`
+        );
       }
-      return `${topDim}${entitySuffix} had the higher ${metricLabel} at ${topVal}, compared to ${secDim} at ${secVal}.`;
+      return capitalizeSentence(
+        `${topDim}${entitySuffix} had the higher ${metricLabel.toLowerCase()} at ${topVal}, compared to ${secDim} at ${secVal}.`
+      );
     }
 
     if (sorted.length >= 3) {

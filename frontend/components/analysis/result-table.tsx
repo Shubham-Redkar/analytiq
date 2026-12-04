@@ -3,6 +3,11 @@
 import React, { useState, useMemo } from "react";
 import type { AnalyticalResultColumn } from "../../lib/analysis-types";
 import { ChevronLeft, ChevronRight, ArrowUpDown, Copy, Check } from "lucide-react";
+import {
+  formatSemanticMetricValue,
+  inferMetricKind,
+  type MetricSemanticKind,
+} from "../../lib/metric-formatter";
 import { formatDisplayHeader } from "../../lib/suggested-questions";
 
 interface ResultTableProps {
@@ -17,24 +22,15 @@ interface ResultTableProps {
 /** Format a cell value for display. Proportion columns (rate/ratio/pct/percent between 0-1) are shown as %. */
 function formatCellValue(
   val: string | number | boolean | null,
-  col: AnalyticalResultColumn
+  col: AnalyticalResultColumn,
+  kind?: MetricSemanticKind
 ): React.ReactNode {
   if (val === null || val === undefined) {
     return <span className="text-muted-foreground italic text-xs">NULL</span>;
   }
   if (typeof val === "number") {
-    const nameLower = col.name.toLowerCase();
-    const looksLikeRate =
-      nameLower.includes("rate") ||
-      nameLower.includes("ratio") ||
-      nameLower.includes("proportion") ||
-      nameLower.includes("pct") ||
-      nameLower.includes("percent") ||
-      nameLower.includes("share");
-    if (looksLikeRate && val >= 0 && val <= 1) {
-      return `${(val * 100).toFixed(2)}%`;
-    }
-    return val.toLocaleString(undefined, { maximumFractionDigits: 4 });
+    const resolvedKind = kind ?? inferMetricKind(col, [val]);
+    return formatSemanticMetricValue(val, resolvedKind, { maxDecimals: 4 });
   }
   return String(val);
 }
@@ -59,6 +55,15 @@ export function ResultTable({
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState<boolean>(true);
   const [copiedCell, setCopiedCell] = useState<string | null>(null);
+
+  const columnKinds = useMemo(() => {
+    return columns.map((col, idx) =>
+      inferMetricKind(
+        col,
+        rows.slice(0, 50).map((r) => r[idx])
+      )
+    );
+  }, [columns, rows]);
 
   // Preserve original indices for evidence highlight tracking
   const indexedRows = useMemo(() => {
@@ -186,7 +191,8 @@ export function ResultTable({
                         <span>
                           {formatCellValue(
                             cell,
-                            columns[colIdx] ?? { name: "", duckdb_type: "", type: "" }
+                            columns[colIdx] ?? { name: "", duckdb_type: "", type: "" },
+                            columnKinds[colIdx]
                           )}
                         </span>
                         <button
