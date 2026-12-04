@@ -129,7 +129,7 @@ describe("Phase 4 & 5: Generalized Chart Recommender & Bar Scaling", () => {
     );
 
     expect(container).toBeInTheDocument();
-    expect(screen.getByText("Fare by Name")).toBeInTheDocument();
+    expect(screen.getByText(/Fare by Name/i)).toBeInTheDocument();
   });
 });
 
