@@ -12,6 +12,7 @@ from app.db.base import Base
 
 if TYPE_CHECKING:
     from app.models.dataset import Dataset
+    from app.models.oauth_identity import OAuthIdentity
     from app.models.session import Session
 
 
@@ -31,9 +32,9 @@ class User(Base):
         index=True,
         nullable=False,
     )
-    password_hash: Mapped[str] = mapped_column(
+    password_hash: Mapped[str | None] = mapped_column(
         String(255),
-        nullable=False,
+        nullable=True,
     )
     display_name: Mapped[str] = mapped_column(
         String(100),
@@ -75,6 +76,12 @@ class User(Base):
     datasets: Mapped[list["Dataset"]] = relationship(
         "Dataset",
         back_populates="owner",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    oauth_identities: Mapped[list["OAuthIdentity"]] = relationship(
+        "OAuthIdentity",
+        back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,
     )

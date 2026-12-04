@@ -139,6 +139,37 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
+    # Google OAuth 2.0 / OIDC (M8.1.1)
+    # ------------------------------------------------------------------
+    google_oauth_enabled: bool = Field(
+        default=False,
+        description="Explicitly enable Google OAuth 2.0 / OIDC authentication.",
+    )
+    google_oauth_client_id: str = Field(
+        default="",
+        description="Google Cloud OAuth 2.0 Client ID.",
+    )
+    google_oauth_client_secret: str = Field(
+        default="",
+        repr=False,
+        description="Google Cloud OAuth 2.0 Client Secret.",
+    )
+    google_oauth_redirect_uri: str = Field(
+        default="",
+        description="Exact authorized Google OAuth callback URL.",
+    )
+    google_oauth_transaction_ttl_seconds: int = Field(
+        default=600,
+        ge=60,
+        le=1800,
+        description="Lifetime in seconds for single-use OAuth authorization transactions.",
+    )
+    frontend_base_url: str = Field(
+        default="http://localhost:3000",
+        description="Browser-facing frontend base URL for post-OAuth redirects.",
+    )
+
+    # ------------------------------------------------------------------
     # LLM Provider Configuration (M3)
     # ------------------------------------------------------------------
     llm_provider: str = Field(
@@ -291,6 +322,21 @@ class Settings(BaseSettings):
                 raise ValueError("CORS_ORIGINS must be explicit (no wildcard '*') in production.")
             if not self.trusted_hosts or any(h.strip() == "*" for h in self.trusted_hosts):
                 raise ValueError("TRUSTED_HOSTS must be explicit (no wildcard '*') in production.")
+        if self.google_oauth_enabled:
+            if (
+                not self.google_oauth_client_id.strip()
+                or not self.google_oauth_client_secret.strip()
+                or not self.google_oauth_redirect_uri.strip()
+            ):
+                raise ValueError(
+                    "GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and "
+                    "GOOGLE_OAUTH_REDIRECT_URI are required when GOOGLE_OAUTH_ENABLED is True."
+                )
+            if self.environment == "production":
+                if not self.google_oauth_redirect_uri.strip().startswith("https://"):
+                    raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must use HTTPS in production.")
+                if not self.frontend_base_url.strip().startswith("https://"):
+                    raise ValueError("FRONTEND_BASE_URL must use HTTPS in production.")
         return self
 
     # ------------------------------------------------------------------
