@@ -9,6 +9,7 @@ from fastapi import APIRouter, Query, Response, status
 from fastapi.responses import PlainTextResponse
 
 from app.api.deps import CurrentUser, DatabaseSession
+from app.core.rate_limit import rate_limiter
 from app.reports.contracts import ReportDocument
 from app.reports.exporters.csv import CSVExporter
 from app.reports.exporters.pdf import PDFExporter
@@ -38,6 +39,7 @@ async def create_report(
     db: DatabaseSession,
 ) -> ReportDetailResponse:
     """Compile selected session runs into a persistent Report."""
+    rate_limiter.check_and_record(f"report_create:{current_user.id}", limit=20, window_seconds=60)
     report = await report_service.create_report(
         db=db,
         user_id=current_user.id,
@@ -237,6 +239,7 @@ async def export_report_pdf(
     db: DatabaseSession,
 ) -> Response:
     """Generate and return a professional PDF export."""
+    rate_limiter.check_and_record(f"report_export:{current_user.id}", limit=30, window_seconds=60)
     report = await report_service.get_report(db, report_id, current_user.id)
     pdf_bytes = PDFExporter.export_report_to_pdf(report)
     filename = _safe_export_filename("AnalytIQ_Report", report.title, "pdf")
@@ -261,6 +264,7 @@ async def export_report_csv(
     db: DatabaseSession,
 ) -> PlainTextResponse:
     """Export tabular result data to CSV with formula injection protection."""
+    rate_limiter.check_and_record(f"report_export:{current_user.id}", limit=30, window_seconds=60)
     report = await report_service.get_report(db, report_id, current_user.id)
     csv_text = CSVExporter.export_report_tables_to_csv(report)
     filename = _safe_export_filename("AnalytIQ_Export", report.title, "csv")

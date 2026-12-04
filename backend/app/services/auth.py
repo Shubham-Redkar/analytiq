@@ -60,7 +60,7 @@ class AuthService:
         db.add(user)
         await db.flush()
         await db.refresh(user)
-        logger.info("User registered successfully: id=%s email=%s", user.id, user.email)
+        logger.info("User registered successfully: id=%s", user.id)
         return user
 
     async def authenticate_user(

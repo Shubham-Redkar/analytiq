@@ -16,6 +16,7 @@ from fastapi import (
 )
 
 from app.api.deps import CurrentUser, DatabaseSession
+from app.core.rate_limit import rate_limiter
 from app.schemas.dataset import (
     DatasetDeleteResponse,
     DatasetListResponse,
@@ -63,6 +64,7 @@ async def upload_dataset(
     ] = None,
 ) -> DatasetResponse:
     """Ingest, validate, and normalize a user-uploaded CSV or XLSX dataset."""
+    rate_limiter.check_and_record(f"upload:{current_user.id}", limit=15, window_seconds=60)
     if not file.filename:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

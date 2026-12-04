@@ -30,7 +30,11 @@ class LoginRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     email: EmailStr = Field(description="User email address.")
-    password: str = Field(min_length=1, description="Account password.")
+    password: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Account password.",
+    )
 
 
 class UserResponse(BaseModel):
