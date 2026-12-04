@@ -81,9 +81,13 @@ export function Navbar() {
             <div className="h-9 w-24 animate-pulse rounded-lg bg-muted" />
           ) : user ? (
             <div className="flex items-center gap-4">
-              <span className="hidden md:inline-block text-sm sm:text-base font-medium text-foreground">
+              <Link
+                href="/settings/security"
+                title="Account security"
+                className="hidden md:inline-block text-sm sm:text-base font-medium text-foreground hover:underline underline-offset-4"
+              >
                 {user.display_name}
-              </span>
+              </Link>
               <Button variant="outline" size="sm" onClick={handleLogout} className="cursor-pointer">
                 Sign out
               </Button>

@@ -6,6 +6,19 @@ export interface User {
   created_at: string;
 }
 
+export interface AuthProvidersResponse {
+  google_enabled: boolean;
+}
+
+export interface GoogleLinkStatusResponse {
+  google_connected: boolean;
+  has_password: boolean;
+}
+
+export interface GoogleLinkInitResponse {
+  authorization_url: string;
+}
+
 export interface ApiErrorResponse {
   detail: string;
 }

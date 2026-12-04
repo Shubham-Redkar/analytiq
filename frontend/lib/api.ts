@@ -1,10 +1,13 @@
 import type {
   ApiErrorResponse,
+  AuthProvidersResponse,
   Dataset,
   DatasetListResponse,
   DatasetPreviewResponse,
   DatasetProfileResponse,
   DatasetQualityResponse,
+  GoogleLinkInitResponse,
+  GoogleLinkStatusResponse,
   User,
 } from "./types";
 
@@ -164,6 +167,31 @@ export const api = {
   async getMe(): Promise<User> {
     return request<User>("/api/v1/auth/me", {
       method: "GET",
+    });
+  },
+
+  async getAuthProviders(): Promise<AuthProvidersResponse> {
+    return request<AuthProvidersResponse>("/api/v1/auth/providers", {
+      method: "GET",
+    });
+  },
+
+  async getGoogleLinkStatus(): Promise<GoogleLinkStatusResponse> {
+    return request<GoogleLinkStatusResponse>("/api/v1/auth/google/status", {
+      method: "GET",
+    });
+  },
+
+  async initiateGoogleLink(password?: string): Promise<GoogleLinkInitResponse> {
+    return request<GoogleLinkInitResponse>("/api/v1/auth/google/link", {
+      method: "POST",
+      body: JSON.stringify({ password: password || null }),
+    });
+  },
+
+  async unlinkGoogle(): Promise<{ status: string; message: string }> {
+    return request<{ status: string; message: string }>("/api/v1/auth/google/link", {
+      method: "DELETE",
     });
   },
 

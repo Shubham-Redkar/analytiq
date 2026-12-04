@@ -1,13 +1,16 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/context/auth-context";
 import { Button } from "@/components/ui/button";
+import { GoogleAuthButton, getOAuthErrorMessage } from "@/components/auth/google-auth-button";
 
-export default function RegisterPage() {
+function RegisterForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const oauthError = getOAuthErrorMessage(searchParams.get("oauth_error"));
   const { register } = useAuth();
 
   const [displayName, setDisplayName] = useState("");
@@ -59,14 +62,16 @@ export default function RegisterPage() {
           </p>
         </div>
 
-        {error && (
+        {(error || oauthError) && (
           <div
             role="alert"
             className="mb-5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm sm:text-[15px] font-medium text-destructive"
           >
-            {error}
+            {error ?? oauthError}
           </div>
         )}
+
+        <GoogleAuthButton redirectPath="/dashboard" />
 
         <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
           <div>
@@ -167,5 +172,19 @@ export default function RegisterPage() {
         </div>
       </div>
     </main>
+  );
+}
+
+export default function RegisterPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="flex min-h-[calc(100vh-4rem)] items-center justify-center p-4 sm:p-6">
+          <div className="w-full max-w-md rounded-2xl border border-border bg-card p-8 shadow-sm animate-pulse h-96" />
+        </main>
+      }
+    >
+      <RegisterForm />
+    </Suspense>
   );
 }
