@@ -136,6 +136,14 @@ class DatasetOverviewBlock(BaseReportBlock):
     row_count: int
     column_count: int
     columns: list[str]
+    total_requests: int = 0
+    completed_analytical_requests: int = 0
+    verified_requests: int = 0
+    clarification_requests: int = 0
+    unsupported_requests: int = 0
+    failed_requests: int = 0
+    missing_cells: int | None = None
+    columns_with_missing: int | None = None
 
 
 class LimitationNoticeBlock(BaseReportBlock):
@@ -178,6 +186,7 @@ class ReportSection(BaseModel):
 
     id: str = Field(default_factory=lambda: f"sec_{uuid.uuid4().hex[:8]}")
     title: str = Field(max_length=200)
+    section_kind: Literal["finding", "note"] = "finding"
     source_question: str | None = None
     source_run_id: str | None = None
     blocks: list[ReportBlock] = Field(default_factory=list)

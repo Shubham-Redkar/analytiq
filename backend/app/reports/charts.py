@@ -3,6 +3,7 @@
 from typing import Any
 
 from app.reports.contracts import ChartBlock, ChartSeriesSpec, ChartSpec, ChartType
+from app.reports.formatter import MetricSemanticKind, infer_metric_kind
 
 
 class ChartBuilder:
@@ -22,6 +23,15 @@ class ChartBuilder:
         if row_count == 1 and col_count == 1:
             return ChartType.KPI_CARD
 
+        # Normalized missing-value overview
+        if (
+            col_count == 3
+            and [str(c.get("name", "")) for c in columns]
+            == ["column_name", "missing_count", "missing_percentage"]
+            and row_count >= 1
+        ):
+            return ChartType.HORIZONTAL_BAR
+
         # 2 columns (e.g. Category + Numeric Metric, or Time series)
         if col_count == 2:
             dim_type = str(columns[0].get("type", "")).upper()
@@ -36,9 +46,16 @@ class ChartBuilder:
             num_types = ["INT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "REAL"]
             metric_type = str(columns[1].get("type", "")).upper()
             if any(t in dim_type for t in num_types) and any(t in metric_type for t in num_types):
+                if row_count == 1 and (
+                    "corr" in dim_name or "corr" in str(columns[1].get("name", "")).lower()
+                ):
+                    return ChartType.KPI_CARD
                 # If neither is named id or key, scatter
                 if not any(k in dim_name for k in ["id", "key", "pclass"]):
                     return ChartType.SCATTER
+            max_label_len = max((len(str(r[0] or "")) for r in rows[:25]), default=0)
+            if max_label_len > 15:
+                return ChartType.HORIZONTAL_BAR
             return ChartType.BAR
 
         # Single row multiple columns
@@ -72,12 +89,23 @@ class ChartBuilder:
             data_points.append(row_dict)
 
         x_key = col_names[0] if col_names else None
-        y_key = col_names[1] if len(col_names) > 1 else None
+        if col_names == ["column_name", "missing_count", "missing_percentage"]:
+            y_key = "missing_percentage"
+        else:
+            y_key = col_names[1] if len(col_names) > 1 else None
+
+        y_units: str | None = None
+        if y_key:
+            y_idx = col_names.index(y_key)
+            y_type = str(columns[y_idx].get("type", ""))
+            y_vals = [r[y_idx] for r in rows[:50] if y_idx < len(r)]
+            kind = infer_metric_kind(y_key, y_type, y_vals)
+            if kind in (MetricSemanticKind.PROPORTION, MetricSemanticKind.PERCENTAGE):
+                y_units = "%"
 
         series: list[ChartSeriesSpec] = []
-        if len(col_names) > 1:
-            for c_name in col_names[1:]:
-                series.append(ChartSeriesSpec(data_key=c_name, name=c_name))
+        if y_key:
+            series.append(ChartSeriesSpec(data_key=y_key, name=y_key))
         elif len(col_names) == 1:
             series.append(ChartSeriesSpec(data_key=col_names[0], name=col_names[0]))
 
@@ -88,6 +116,7 @@ class ChartBuilder:
             y_axis_key=y_key,
             series=series,
             data=data_points,
+            units=y_units,
             truncated=truncated,
             evidence_fingerprint=evidence_fingerprint,
         )

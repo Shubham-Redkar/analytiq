@@ -2,6 +2,7 @@
 
 import logging
 import math
+import re
 import uuid
 
 from fastapi import APIRouter, Query, Response, status
@@ -219,6 +220,13 @@ async def delete_report(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+def _safe_export_filename(prefix: str, title: str, ext: str) -> str:
+    """Return an ASCII-safe Content-Disposition filename for PDF/CSV exports."""
+    normalized = title.replace("\u2014", "-").replace("\u2013", "-")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", normalized).strip("._-")[:40]
+    return f"{prefix}_{slug or 'Report'}.{ext}"
+
+
 @router.get(
     "/{report_id}/export/pdf",
     summary="Export report as a formatted PDF document",
@@ -231,7 +239,7 @@ async def export_report_pdf(
     """Generate and return a professional PDF export."""
     report = await report_service.get_report(db, report_id, current_user.id)
     pdf_bytes = PDFExporter.export_report_to_pdf(report)
-    filename = f"AnalytIQ_Report_{report.title.replace(' ', '_')[:40]}.pdf"
+    filename = _safe_export_filename("AnalytIQ_Report", report.title, "pdf")
 
     return Response(
         content=pdf_bytes,
@@ -255,7 +263,7 @@ async def export_report_csv(
     """Export tabular result data to CSV with formula injection protection."""
     report = await report_service.get_report(db, report_id, current_user.id)
     csv_text = CSVExporter.export_report_tables_to_csv(report)
-    filename = f"AnalytIQ_Export_{report.title.replace(' ', '_')[:40]}.csv"
+    filename = _safe_export_filename("AnalytIQ_Export", report.title, "csv")
 
     return PlainTextResponse(
         content=csv_text,
