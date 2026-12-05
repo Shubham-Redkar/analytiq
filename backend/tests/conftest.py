@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 from app.core.config import get_settings
+from app.core.rate_limit import rate_limiter
 from app.db.base import Base
 from app.db.session import get_db_session
 from app.main import app
@@ -27,6 +28,12 @@ _test_db_initialized = False
 
 
 APPROVED_TEST_DATABASE = "analytiq_test_db"
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter() -> None:
+    """Clear in-process rate limiter buckets between isolated tests."""
+    rate_limiter.clear()
 
 
 async def verify_test_database_identity(conn) -> None:
@@ -130,7 +137,7 @@ async def setup_test_db() -> AsyncGenerator[None, None]:
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "TRUNCATE TABLE analysis_runs, analysis_sessions, "
+                    "TRUNCATE TABLE reports, analysis_runs, analysis_sessions, "
                     "datasets, sessions, users RESTART IDENTITY CASCADE"
                 )
             )

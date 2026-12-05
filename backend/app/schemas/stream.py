@@ -21,6 +21,7 @@ class StreamProgressEvent(BaseModel):
     elapsed_ms: float = 0.0
     payload: dict[str, Any] | None = None
     result: WorkflowAnalysisResponse | None = None
+    session_id: str | None = None
 
 
 class CancellationResponse(BaseModel):

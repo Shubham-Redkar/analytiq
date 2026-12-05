@@ -67,12 +67,13 @@ def verify_csrf(request: Request) -> None:
             detail="CSRF validation failed: missing origin.",
         )
 
-    # Allowed origins: configured CORS origins and server host/netloc
+    # Allowed origins: configured CORS origins and validated server host/netloc
     allowed = {o.rstrip("/") for o in settings.cors_origins}
     host = request.headers.get("host")
     if host:
-        allowed.add(f"http://{host}".rstrip("/"))
         allowed.add(f"https://{host}".rstrip("/"))
+        if settings.environment != "production":
+            allowed.add(f"http://{host}".rstrip("/"))
 
     if caller_origin not in allowed:
         logger.warning(

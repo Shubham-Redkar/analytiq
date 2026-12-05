@@ -6,6 +6,7 @@ verifiable execution evidence, with deterministic fallback when LLM is unavailab
 
 import json
 import logging
+import math
 import re
 from typing import Any
 
@@ -173,6 +174,31 @@ class ResultInterpreterAgent:
             first_items = list(points.items())[:3]
             pairs = ", ".join(f"{k}={v}" for k, v in first_items)
             summary = f"Analysis returned 1 record: {pairs}."
+
+            # Specialized clear summary for correlation queries
+            if len(col_names) == 2 and any("corr" in c.lower() for c in col_names):
+                corr_idx = 0 if "corr" in col_names[0].lower() else 1
+                pair_idx = 1 - corr_idx
+                raw_corr = rows[0][corr_idx]
+                raw_pairs = rows[0][pair_idx]
+                pairs_int = int(raw_pairs) if isinstance(raw_pairs, (int, float)) else 0
+                if (
+                    raw_corr is None
+                    or (isinstance(raw_corr, float) and math.isnan(raw_corr))
+                    or pairs_int < 2
+                ):
+                    summary = (
+                        f"Correlation is undefined due to insufficient paired observations "
+                        f"or zero variance across {pairs_int} valid non-null pairs."
+                    )
+                else:
+                    corr_f = float(raw_corr)
+                    summary = (
+                        f"The Pearson correlation coefficient is {corr_f:.4f} "
+                        f"across {pairs_int} valid non-null pairs. "
+                        "Note that correlation does not imply causation."
+                    )
+
             for col_idx, col_name in enumerate(col_names):
                 claims.append(
                     ScalarValueClaim(
@@ -193,6 +219,59 @@ class ResultInterpreterAgent:
                     summary=summary,
                     key_findings=[f"{k}: {v}" for k, v in points.items()],
                     data_points=points,
+                    caveats=[],
+                    is_fallback=True,
+                ),
+                claims,
+            )
+
+        # Normalized missing-value overview (column_name, missing_count, missing_percentage)
+        if col_names == ["column_name", "missing_count", "missing_percentage"]:
+            affected_rows = [r for r in rows if int(r[1] or 0) > 0]
+            affected_count = len(affected_rows)
+            total_missing = sum(int(r[1] or 0) for r in affected_rows)
+            if affected_count == 0:
+                summary = "No columns contain missing values."
+                key_findings = ["0 missing cells across all inspected columns."]
+            else:
+                top_col = affected_rows[0][0]
+                top_pct = float(affected_rows[0][2] or 0.0)
+                col_word = "column contains" if affected_count == 1 else "columns contain"
+                cell_word = "cell" if total_missing == 1 else "cells"
+                summary = (
+                    f"{affected_count} {col_word} missing values, with {total_missing} missing "
+                    f"{cell_word} in total. {top_col} has the highest missing-value percentage "
+                    f"at {top_pct:.2f}%."
+                )
+                key_findings = [
+                    f"{r[0]}: {r[1]} missing ({float(r[2] or 0.0):.2f}%)" for r in affected_rows[:5]
+                ]
+            claims.append(RowCountClaim(claimed_count=row_count, is_dataset_total=False))
+            for r_idx, r in enumerate(rows[:5]):
+                claims.append(
+                    DimensionAssociatedValueClaim(
+                        dimension_name="column_name",
+                        dimension_value=r[0],
+                        metric_name="missing_count",
+                        claimed_value=r[1],
+                        evidence_references=[
+                            EvidenceReference(
+                                result_fingerprint=fingerprint,
+                                row_index=r_idx,
+                                column_name="missing_count",
+                                expected_value=r[1],
+                            )
+                        ],
+                    )
+                )
+            return (
+                InterpretationOutput(
+                    summary=summary,
+                    key_findings=key_findings,
+                    data_points={
+                        "affected_columns": affected_count,
+                        "total_missing_cells": total_missing,
+                    },
                     caveats=[],
                     is_fallback=True,
                 ),
@@ -272,30 +351,58 @@ class ResultInterpreterAgent:
                         )
 
                 if ctype == ClaimType.SCALAR_VALUE:
+                    m_name = str(c.get("metric_name", "")).strip()
+                    if not m_name:
+                        continue
+                    val = (
+                        c.get("claimed_value")
+                        if c.get("claimed_value") is not None
+                        else c.get("value")
+                    )
                     parsed.append(
                         ScalarValueClaim(
-                            metric_name=str(c.get("metric_name", "")),
-                            claimed_value=c.get("claimed_value"),
+                            metric_name=m_name,
+                            claimed_value=val,
                             aggregation=c.get("aggregation"),
                             unit=c.get("unit"),
                             evidence_references=refs,
                         )
                     )
                 elif ctype == ClaimType.DIMENSION_ASSOCIATED_VALUE:
+                    d_name = str(c.get("dimension_name", "")).strip()
+                    m_name = str(c.get("metric_name", "")).strip()
+                    val = (
+                        c.get("claimed_value")
+                        if c.get("claimed_value") is not None
+                        else c.get("value")
+                    )
+                    dim_val = (
+                        c.get("dimension_value")
+                        if c.get("dimension_value") is not None
+                        else c.get("entity_value", c.get("entity"))
+                    )
                     parsed.append(
                         DimensionAssociatedValueClaim(
-                            dimension_name=str(c.get("dimension_name", "")),
-                            dimension_value=c.get("dimension_value"),
-                            metric_name=str(c.get("metric_name", "")),
-                            claimed_value=c.get("claimed_value"),
+                            dimension_name=d_name,
+                            dimension_value=dim_val,
+                            metric_name=m_name,
+                            claimed_value=val,
                             unit=c.get("unit"),
                             evidence_references=refs,
                         )
                     )
                 elif ctype == ClaimType.ROW_COUNT:
+                    cnt_val = c.get("claimed_count")
+                    if cnt_val is None:
+                        cnt_val = c.get("count")
+                    if cnt_val is None:
+                        cnt_val = c.get("value")
+                    if cnt_val is None:
+                        continue
+                    cnt = int(cnt_val)
                     parsed.append(
                         RowCountClaim(
-                            claimed_count=int(c.get("claimed_count", 0)),
+                            claimed_count=cnt,
                             is_dataset_total=bool(c.get("is_dataset_total", False)),
                             evidence_references=refs,
                         )
@@ -403,6 +510,16 @@ class ResultInterpreterAgent:
         """Interpret results with LLM or fallback, returning interpretation and claims."""
         fingerprint = evidence.result_fingerprint if evidence else ""
 
+        col_names = [c.name for c in columns]
+
+        # Normalized missing-value overview is 100% deterministic; skip LLM call
+        if col_names == ["column_name", "missing_count", "missing_percentage"]:
+            return self._build_deterministic_fallback(question, columns, rows, evidence)
+
+        # Single-row correlation result is deterministic and includes causation caveat
+        if len(rows) == 1 and len(col_names) == 2 and any("corr" in c.lower() for c in col_names):
+            return self._build_deterministic_fallback(question, columns, rows, evidence)
+
         # Check budget first
         if not budget.can_make_llm_call():
             logger.info("Interpreter: Budget prevents LLM call; using deterministic fallback.")
@@ -410,7 +527,6 @@ class ResultInterpreterAgent:
 
         # Minimize payload sent to LLM (sample up to top 15 rows)
         sample_rows = rows[:15]
-        col_names = [c.name for c in columns]
 
         user_prompt = f"""Question: {question}
 Result Columns: {json.dumps(col_names)}
@@ -470,7 +586,17 @@ Provide a factual summary of these results adhering strictly to the JSON schema.
                     )
                     return self._build_deterministic_fallback(question, columns, rows, evidence)
 
-                # If no claims produced by LLM, generate basic fallback claims
+                # Filter out unreferenced multi-cell claims so they don't cause spurious
+                # INSUFFICIENT_EVIDENCE rejections when the LLM omits evidence_references.
+                is_multi_cell = len(rows) > 1 or len(columns) > 1
+                if is_multi_cell:
+                    parsed_claims = [
+                        c
+                        for c in parsed_claims
+                        if isinstance(c, (RowCountClaim, EmptyResultObservationClaim))
+                        or bool(getattr(c, "evidence_references", None))
+                    ]
+
                 if not parsed_claims:
                     _, parsed_claims = self._build_deterministic_fallback(
                         question, columns, rows, evidence

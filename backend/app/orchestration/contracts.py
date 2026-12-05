@@ -1,5 +1,6 @@
 """Orchestration domain models, trace contracts, and status definitions for M4."""
 
+import re
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -65,6 +66,7 @@ class TraceEvent(BaseModel):
 class ClarificationOption(BaseModel):
     """Suggested option for resolving an analytical ambiguity."""
 
+    key: str = ""
     label: str
     description: str
     suggested_column: str | None = None
@@ -74,6 +76,7 @@ class ClarificationOption(BaseModel):
 class ClarificationOutput(BaseModel):
     """Actionable structured clarification produced by clarification agent."""
 
+    needs_clarification: bool = True
     clarification_type: ClarificationType
     question: str
     options: list[ClarificationOption] = Field(default_factory=list)
@@ -161,3 +164,22 @@ class OrchestrationResult(BaseModel):
             error_message=self.error_message,
             evidence=self.evidence,
         )
+
+
+def sanitize_user_error_message(
+    raw: str | None,
+    fallback: str = "Unable to complete this analysis. Please try again or rephrase your question.",
+) -> str:
+    """Strip ANSI escape codes, class reprs, file paths, and tracebacks from user-facing errors."""
+    if not raw or not raw.strip():
+        return fallback
+    cleaned = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw)
+    cleaned = re.sub(r"<class '[^']+'>", "expression", cleaned)
+    # Remove filesystem paths like /home/... or /tmp/... or storage/...
+    cleaned = re.sub(r"(?:/[\w.\-]+){2,}", "[internal path]", cleaned)
+    if "Traceback" in cleaned or 'File "' in cleaned:
+        return fallback
+    first_line = cleaned.strip().splitlines()[0].strip()
+    if not first_line:
+        return fallback
+    return first_line[:240]

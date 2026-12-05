@@ -71,6 +71,7 @@ class WorkflowAnalysisResponse(BaseModel):
 
     request_id: str
     dataset_id: uuid.UUID
+    session_id: uuid.UUID | None = None
     status: str
     question: str
     intent: str

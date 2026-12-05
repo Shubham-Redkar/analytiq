@@ -86,6 +86,12 @@ export function EvidencePanel({
           </div>
         </div>
 
+        {verification?.verified_explanation && (
+          <p className="text-muted-foreground text-xs pt-1 border-t border-border/40 font-mono bg-muted/30 p-2 rounded-md">
+            {verification.verified_explanation}
+          </p>
+        )}
+
         {verification?.verification_notes && (
           <p className="text-muted-foreground italic text-xs pt-1">
             {verification.verification_notes}
@@ -186,7 +192,11 @@ export function EvidencePanel({
           <div className="flex justify-between">
             <span>Duration:</span>
             <span className="font-mono text-foreground">
-              {evidence.execution_duration_ms.toFixed(1)} ms
+              {evidence.execution_duration_ms?.toFixed(1) ??
+                evidence.total_duration_ms?.toFixed(1) ??
+                evidence.query_duration_ms?.toFixed(1) ??
+                "N/A"}{" "}
+              ms
             </span>
           </div>
           <div className="flex justify-between">

@@ -91,6 +91,7 @@ class OrchestrationService:
         question: str,
         user_id: uuid.UUID,
         request_id: str | None = None,
+        conversation_context: str | None = None,
     ) -> OrchestrationResult:
         """Run the end-to-end multi-agent LangGraph workflow."""
         async with self.admission.acquire_ticket(
@@ -102,6 +103,7 @@ class OrchestrationService:
                 user_id=user_id,
                 request_id=request_id,
                 remaining_timeout=remaining_timeout,
+                conversation_context=conversation_context,
             )
 
     async def _execute_workflow_internal(
@@ -111,6 +113,7 @@ class OrchestrationService:
         user_id: uuid.UUID,
         request_id: str | None = None,
         remaining_timeout: float | None = None,
+        conversation_context: str | None = None,
     ) -> OrchestrationResult:
         """Internal workflow execution within admission ticket."""
         req_id = request_id or str(uuid.uuid4())
@@ -157,6 +160,7 @@ class OrchestrationService:
             "question": question,
             "dataset_context": context,
             "dataset_parquet_path": str(parquet_path),
+            "conversation_context": conversation_context,
             "status": OrchestrationStatus.COMPLETED,
             "intent": IntentCategory.ANALYTICAL_QUERY,
             "step_count": 0,
@@ -207,7 +211,10 @@ class OrchestrationService:
                 status=OrchestrationStatus.FAILED,
                 question=question,
                 intent="Analytical query failed.",
-                error_message=f"Workflow failed: {e}",
+                error_message=(
+                    "Unable to complete this analysis due to an unexpected processing error. "
+                    "Please try again."
+                ),
                 trace_events=tracer.get_events(),
                 total_duration_ms=round((time.monotonic() - start_time) * 1000, 2),
             )

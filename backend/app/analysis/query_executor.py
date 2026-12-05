@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Sequence
 from datetime import date, datetime
@@ -29,6 +30,8 @@ class QueryResourceLimitError(QueryExecutionError):
 def _json_safe_cell(val: Any) -> Any:
     """Safely convert cell data types into JSON-compatible values without precision loss."""
     if val is None:
+        return None
+    if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
         return None
     if isinstance(val, (int, float, bool, str)):
         return val

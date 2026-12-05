@@ -8,6 +8,10 @@ import re
 
 from app.analysis.contracts import DatasetAnalyticalContext
 from app.orchestration.contracts import ClarificationType
+from app.orchestration.semantic_classifier import (
+    ColumnSemanticRole,
+    classify_column_semantics,
+)
 from app.orchestration.state import GroundingAnalysis
 
 # Terms indicating subjective comparisons without criteria
@@ -58,7 +62,17 @@ def ground_question_in_schema(
             t in col.physical_type.lower()
             for t in ["int", "float", "double", "decimal", "numeric", "real"]
         )
+        or col.logical_type in ("integer", "float", "number")
     ]
+    # Filter out identifiers and categorical codes for default metric suggestions
+    meaningful_metrics = [
+        col.name
+        for col in context.columns
+        if col.name in numeric_cols
+        and classify_column_semantics(col, context.row_count)
+        not in (ColumnSemanticRole.IDENTIFIER, ColumnSemanticRole.CATEGORICAL_CODE)
+    ]
+    preferred_metrics = meaningful_metrics or numeric_cols
     date_cols = [
         col.name
         for col in context.columns
@@ -74,12 +88,12 @@ def ground_question_in_schema(
     has_avg_request = any(re.search(pat, clean_q) for pat in BARE_AVERAGE_PATTERNS) or (
         bool(re.search(r"\b(average|mean|avg)\b", clean_q))
         and not any(
-            col.lower() in clean_q or col.lower().replace("_", " ") in clean_q
+            bool(re.search(r"\b" + re.escape(col.lower().replace("_", " ")) + r"\b", clean_q))
             for col in numeric_cols
         )
     )
     if has_avg_request:
-        num_cols_msg = ", ".join(numeric_cols)
+        num_cols_msg = ", ".join(preferred_metrics)
         return GroundingAnalysis(
             is_grounded=False,
             ambiguity_detected=True,
@@ -89,12 +103,46 @@ def ground_question_in_schema(
             ),
             referenced_columns=[],
             missing_columns=[],
-            candidate_metrics=numeric_cols,
+            candidate_metrics=preferred_metrics,
             candidate_dimensions=categorical_cols,
             suggested_clarification=(
-                f"Please specify which metric to average. Available columns: {num_cols_msg}."
+                f"Please specify which metric to measure. Suggested metrics: {num_cols_msg}."
             ),
         )
+
+    # 1b. Check correlation / relationship queries for numeric operands
+    is_corr_query = bool(re.search(r"\b(correlation|correlated|correlate)\b", clean_q)) or bool(
+        re.search(r"\brelationship\s+between\b", clean_q)
+    )
+    if is_corr_query:
+        matched_cols = [
+            col.name
+            for col in context.columns
+            if re.search(r"\b" + re.escape(col.name.lower().replace("_", " ")) + r"\b", clean_q)
+            or re.search(r"\b" + re.escape(col.name.lower()) + r"\b", clean_q)
+        ]
+        matched_numeric = [c for c in matched_cols if c in numeric_cols]
+        matched_non_numeric = [c for c in matched_cols if c not in numeric_cols]
+        if len(matched_numeric) < 2:
+            num_cols_msg = ", ".join(numeric_cols)
+            if matched_non_numeric:
+                reason = (
+                    f"Correlation requires two numeric columns, but non-numeric column(s) "
+                    f"({', '.join(matched_non_numeric)}) were specified."
+                )
+            else:
+                reason = "Correlation analysis requires two numeric columns."
+            return GroundingAnalysis(
+                is_grounded=False,
+                ambiguity_detected=True,
+                ambiguity_type=ClarificationType.MISSING_TARGET_METRIC.value,
+                ambiguity_reason=reason,
+                referenced_columns=matched_cols,
+                missing_columns=[],
+                candidate_metrics=numeric_cols,
+                candidate_dimensions=categorical_cols,
+                suggested_clarification=(f"{reason} Available numeric columns: {num_cols_msg}."),
+            )
 
     # 2. Check for subjective ranking / superlatives without metric criteria
     for pat in SUBJECTIVE_PATTERNS:

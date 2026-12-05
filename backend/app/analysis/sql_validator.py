@@ -15,6 +15,7 @@ This validator implements an explicit, deny-by-default security policy:
 """
 
 import logging
+import re
 
 import sqlglot
 from sqlglot import exp
@@ -50,6 +51,9 @@ ALLOWED_FUNCTIONS = {
     "VARIANCE",
     "VAR_SAMP",
     "VAR_POP",
+    "CORR",
+    "COVAR_SAMP",
+    "COVAR_POP",
     # Math
     "ROUND",
     "CEIL",
@@ -71,6 +75,8 @@ ALLOWED_FUNCTIONS = {
     "COALESCE",
     "NULLIF",
     "IFNULL",
+    "CASE",
+    "IF",
     # Date & time
     "DATE_TRUNC",
     "EXTRACT",
@@ -116,10 +122,35 @@ class SQLSecurityValidator:
         self.max_result_rows = max_result_rows
         self.max_sql_length = max_sql_length
 
+    @staticmethod
+    def _normalize_sql_input(sql: str) -> str:
+        """Strip markdown code fences and trailing sentence-ending punctuation safely."""
+        cleaned = sql.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:sql)?\s*", "", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+        # Strip trailing period(s) sometimes appended by LLMs from prose examples
+        cleaned = re.sub(r"\.+\s*$", "", cleaned).strip()
+        # Strip a single trailing semicolon only if there are no internal semicolons
+        if cleaned.endswith(";") and cleaned.count(";") == 1:
+            cleaned = cleaned[:-1].strip()
+        return cleaned
+
+    @staticmethod
+    def _sanitize_parser_error(raw_msg: str) -> str:
+        """Remove ANSI escape codes and internal parser class names from error messages."""
+        no_ansi = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", raw_msg)
+        no_classes = re.sub(r"<class '[^']+'>", "expression", no_ansi)
+        first_line = no_classes.strip().splitlines()[0] if no_classes.strip() else ""
+        if not first_line:
+            return "The generated SQL query has a syntax error."
+        return f"SQL syntax issue: {first_line[:200]}"
+
     def validate(
         self,
         sql: str,
         context: DatasetAnalyticalContext,
+        question: str | None = None,
     ) -> SQLValidationResult:
         """Validate proposed SQL against the dataset context and return a strongly typed result."""
         # 1. Length validation
@@ -130,7 +161,13 @@ class SQLSecurityValidator:
                 error_message="SQL query cannot be empty.",
             )
 
-        trimmed = sql.strip()
+        trimmed = self._normalize_sql_input(sql)
+        if not trimmed:
+            return SQLValidationResult(
+                is_valid=False,
+                category=SQLValidationCategory.SYNTAX_ERROR,
+                error_message="SQL query cannot be empty.",
+            )
         if len(trimmed) > self.max_sql_length:
             return SQLValidationResult(
                 is_valid=False,
@@ -144,16 +181,18 @@ class SQLSecurityValidator:
         try:
             parsed_expressions = sqlglot.parse(trimmed, read="duckdb")
         except ParseError as pe:
+            logger.warning("SQLGlot parse error: %s", pe)
             return SQLValidationResult(
                 is_valid=False,
                 category=SQLValidationCategory.SYNTAX_ERROR,
-                error_message=f"SQL syntax error: {pe}",
+                error_message=self._sanitize_parser_error(str(pe)),
             )
         except Exception as e:
+            logger.warning("SQL parser exception: %s", e)
             return SQLValidationResult(
                 is_valid=False,
                 category=SQLValidationCategory.SYNTAX_ERROR,
-                error_message=f"Malformed SQL query: {e}",
+                error_message=self._sanitize_parser_error(str(e)),
             )
 
         if not parsed_expressions or parsed_expressions[0] is None:
@@ -329,7 +368,30 @@ class SQLSecurityValidator:
                 )
             referenced_columns.add(valid_columns_case_map[col_lower])
 
-        # 9. Result limit inspection & safe outer constraint
+        # 9. Semantic AST check: Rate / Proportion calculations
+        # If question or alias asks for a rate/proportion, COUNT(col)/COUNT(*)
+        # is semantically invalid because COUNT(col) counts non-null rows.
+        for div in root.find_all(exp.Div):
+            left = div.this
+            right = div.expression
+            if isinstance(left, exp.Count) and isinstance(right, exp.Count):
+                # Check if left is counting a column while right is counting all or column
+                count_col = left.this
+                if isinstance(count_col, exp.Column):
+                    col_nm = count_col.name
+                    err = (
+                        f'Semantic error: Query calculates COUNT("{col_nm}") / COUNT(*), '
+                        "which computes non-null coverage instead of an outcome rate. "
+                        f'To compute rate/proportion, use AVG("{col_nm}") or '
+                        f'SUM(CASE WHEN "{col_nm}" = 1 THEN 1 ELSE 0 END) * 1.0 / COUNT(*).'
+                    )
+                    return SQLValidationResult(
+                        is_valid=False,
+                        category=SQLValidationCategory.SEMANTIC_ERROR,
+                        error_message=err,
+                    )
+
+        # 10. Result limit inspection & safe outer constraint
         has_user_limit = False
         requested_limit: int | None = None
         limit_node = root.args.get("limit")

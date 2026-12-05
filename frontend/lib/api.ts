@@ -1,10 +1,13 @@
 import type {
   ApiErrorResponse,
+  AuthProvidersResponse,
   Dataset,
   DatasetListResponse,
   DatasetPreviewResponse,
   DatasetProfileResponse,
   DatasetQualityResponse,
+  GoogleLinkInitResponse,
+  GoogleLinkStatusResponse,
   User,
 } from "./types";
 
@@ -70,7 +73,74 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     throw new ApiError(errorMessage, response.status);
   }
 
-  return response.json() as Promise<T>;
+  // A JSON endpoint returning 204 or empty text is an unexpected contract violation
+  if (response.status === 204 || response.headers.get("content-length") === "0") {
+    throw new ApiError(
+      `Expected JSON response from ${endpoint} but received status ${response.status} with empty content.`,
+      response.status,
+      "server"
+    );
+  }
+
+  const text = await response.text();
+  if (!text || text.trim() === "") {
+    throw new ApiError(
+      `Expected JSON response from ${endpoint} but received empty body.`,
+      response.status,
+      "server"
+    );
+  }
+
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiError(
+      `Failed to parse server response from ${endpoint} as JSON.`,
+      response.status,
+      "server"
+    );
+  }
+}
+
+/**
+ * Perform a request to an endpoint that explicitly returns no content (e.g. HTTP 204).
+ * Returns Promise<void> without unsafe generic casts.
+ */
+async function requestVoid(endpoint: string, options: RequestInit = {}): Promise<void> {
+  const url = `${API_BASE}${endpoint}`;
+  const headers = new Headers(options.headers || {});
+
+  if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError(
+      "Unable to connect to the server. Please check your network connection.",
+      0,
+      "network"
+    );
+  }
+
+  if (!response.ok) {
+    let errorMessage = `Request failed with status ${response.status}`;
+    try {
+      const errorData = (await response.json()) as ApiErrorResponse;
+      if (errorData?.detail) {
+        errorMessage = errorData.detail;
+      }
+    } catch {
+      // Non-JSON error body
+    }
+    throw new ApiError(errorMessage, response.status);
+  }
 }
 
 export const api = {
@@ -97,6 +167,31 @@ export const api = {
   async getMe(): Promise<User> {
     return request<User>("/api/v1/auth/me", {
       method: "GET",
+    });
+  },
+
+  async getAuthProviders(): Promise<AuthProvidersResponse> {
+    return request<AuthProvidersResponse>("/api/v1/auth/providers", {
+      method: "GET",
+    });
+  },
+
+  async getGoogleLinkStatus(): Promise<GoogleLinkStatusResponse> {
+    return request<GoogleLinkStatusResponse>("/api/v1/auth/google/status", {
+      method: "GET",
+    });
+  },
+
+  async initiateGoogleLink(password?: string): Promise<GoogleLinkInitResponse> {
+    return request<GoogleLinkInitResponse>("/api/v1/auth/google/link", {
+      method: "POST",
+      body: JSON.stringify({ password: password || null }),
+    });
+  },
+
+  async unlinkGoogle(): Promise<{ status: string; message: string }> {
+    return request<{ status: string; message: string }>("/api/v1/auth/google/link", {
+      method: "DELETE",
     });
   },
 
@@ -200,7 +295,7 @@ export const api = {
   },
 
   async deleteAnalysisSession(sessionId: string): Promise<void> {
-    return request(`/api/v1/sessions/${sessionId}`, { method: "DELETE" });
+    return requestVoid(`/api/v1/sessions/${sessionId}`, { method: "DELETE" });
   },
 
   async executeAnalysis(
@@ -221,5 +316,59 @@ export const api = {
     return request(`/api/v1/datasets/${datasetId}/analysis/${requestId}/cancel`, {
       method: "POST",
     });
+  },
+
+  // --- M7 Reports Endpoints ---
+  async listReports(
+    page = 1,
+    pageSize = 20,
+    datasetId?: string
+  ): Promise<import("./report-types").ReportListResponse> {
+    const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+    if (datasetId) qs.set("dataset_id", datasetId);
+    return request(`/api/v1/reports?${qs.toString()}`, { method: "GET" });
+  },
+
+  async createReport(
+    payload: import("./report-types").CreateReportPayload
+  ): Promise<import("./report-types").ReportDetail> {
+    return request("/api/v1/reports", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async getReport(reportId: string): Promise<import("./report-types").ReportDetail> {
+    return request(`/api/v1/reports/${reportId}`, { method: "GET" });
+  },
+
+  async updateReport(
+    reportId: string,
+    payload: import("./report-types").UpdateReportPayload
+  ): Promise<import("./report-types").ReportDetail> {
+    return request(`/api/v1/reports/${reportId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async duplicateReport(reportId: string): Promise<import("./report-types").ReportDetail> {
+    return request(`/api/v1/reports/${reportId}/duplicate`, {
+      method: "POST",
+    });
+  },
+
+  async deleteReport(reportId: string): Promise<void> {
+    return requestVoid(`/api/v1/reports/${reportId}`, {
+      method: "DELETE",
+    });
+  },
+
+  getReportPdfUrl(reportId: string): string {
+    return `${API_BASE}/api/v1/reports/${reportId}/export/pdf`;
+  },
+
+  getReportCsvUrl(reportId: string): string {
+    return `${API_BASE}/api/v1/reports/${reportId}/export/csv`;
   },
 };

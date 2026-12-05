@@ -3,6 +3,37 @@
 import React, { useState, useMemo } from "react";
 import type { AnalyticalResultColumn } from "../../lib/analysis-types";
 import { ChevronLeft, ChevronRight, ArrowUpDown, Copy, Check } from "lucide-react";
+import {
+  formatSemanticMetricValue,
+  inferMetricKind,
+  type MetricSemanticKind,
+} from "../../lib/metric-formatter";
+import { formatDisplayHeader } from "../../lib/suggested-questions";
+
+interface ResultTableProps {
+  columns: AnalyticalResultColumn[];
+  rows: (string | number | boolean | null)[][];
+  totalRowCount?: number | null;
+  datasetRowCount?: number | null;
+  truncated?: boolean;
+  highlightCoordinates?: { row: number; colName: string } | null;
+}
+
+/** Format a cell value for display. Proportion columns (rate/ratio/pct/percent between 0-1) are shown as %. */
+function formatCellValue(
+  val: string | number | boolean | null,
+  col: AnalyticalResultColumn,
+  kind?: MetricSemanticKind
+): React.ReactNode {
+  if (val === null || val === undefined) {
+    return <span className="text-muted-foreground italic text-xs">NULL</span>;
+  }
+  if (typeof val === "number") {
+    const resolvedKind = kind ?? inferMetricKind(col, [val]);
+    return formatSemanticMetricValue(val, resolvedKind, { maxDecimals: 4 });
+  }
+  return String(val);
+}
 
 interface ResultTableProps {
   columns: AnalyticalResultColumn[];
@@ -24,6 +55,15 @@ export function ResultTable({
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState<boolean>(true);
   const [copiedCell, setCopiedCell] = useState<string | null>(null);
+
+  const columnKinds = useMemo(() => {
+    return columns.map((col, idx) =>
+      inferMetricKind(
+        col,
+        rows.slice(0, 50).map((r) => r[idx])
+      )
+    );
+  }, [columns, rows]);
 
   // Preserve original indices for evidence highlight tracking
   const indexedRows = useMemo(() => {
@@ -117,7 +157,7 @@ export function ResultTable({
                   className="px-3.5 py-2.5 cursor-pointer hover:bg-muted/70 transition select-none"
                 >
                   <div className="flex items-center gap-1.5">
-                    <span>{col.name}</span>
+                    <span>{formatDisplayHeader(col.name)}</span>
                     <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </div>
                 </th>
@@ -149,12 +189,10 @@ export function ResultTable({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span>
-                          {cell === null ? (
-                            <span className="text-muted-foreground italic text-xs">NULL</span>
-                          ) : typeof cell === "number" ? (
-                            cell.toLocaleString(undefined, { maximumFractionDigits: 4 })
-                          ) : (
-                            String(cell)
+                          {formatCellValue(
+                            cell,
+                            columns[colIdx] ?? { name: "", duckdb_type: "", type: "" },
+                            columnKinds[colIdx]
                           )}
                         </span>
                         <button

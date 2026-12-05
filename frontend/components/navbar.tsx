@@ -18,6 +18,7 @@ export function Navbar() {
   const isDashboard = pathname === "/dashboard";
   const isDatasets = pathname?.startsWith("/datasets");
   const isAnalysis = pathname?.startsWith("/analysis");
+  const isReports = pathname?.startsWith("/reports");
 
   return (
     <header className="sticky top-0 z-50 w-full border-b border-border/60 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60">
@@ -62,6 +63,15 @@ export function Navbar() {
               >
                 Analysis
               </Link>
+              <Link
+                href="/reports"
+                aria-current={isReports ? "page" : undefined}
+                className={`transition-colors hover:text-foreground ${
+                  isReports ? "text-foreground font-semibold" : "text-muted-foreground font-medium"
+                }`}
+              >
+                Reports
+              </Link>
             </nav>
           )}
         </div>
@@ -71,9 +81,13 @@ export function Navbar() {
             <div className="h-9 w-24 animate-pulse rounded-lg bg-muted" />
           ) : user ? (
             <div className="flex items-center gap-4">
-              <span className="hidden md:inline-block text-sm sm:text-base font-medium text-foreground">
+              <Link
+                href="/settings/security"
+                title="Account security"
+                className="hidden md:inline-block text-sm sm:text-base font-medium text-foreground hover:underline underline-offset-4"
+              >
                 {user.display_name}
-              </span>
+              </Link>
               <Button variant="outline" size="sm" onClick={handleLogout} className="cursor-pointer">
                 Sign out
               </Button>

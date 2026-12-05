@@ -140,7 +140,44 @@ def verify_intent_consistency(
                     mismatched_metric=ref_col,
                 )
 
-    # 6. Check filter direction: detect explicit polarity mismatches in string literals
+    # 6. Check rate / proportion calculations
+    # e.g., question asks for rate/proportion/survival, but SQL used COUNT(col)/COUNT(*)
+    if any(k in q_lower for k in ("rate", "proportion", "percentage", "ratio", "survival")):
+        for div in ast.find_all(exp.Div):
+            left = div.this
+            right = div.expression
+            if isinstance(left, exp.Count) and isinstance(right, exp.Count):
+                count_col = left.this
+                if isinstance(count_col, exp.Column):
+                    col_nm = count_col.name
+                    det = (
+                        f"Question requested a rate/proportion, but query computed "
+                        f'COUNT("{col_nm}")/COUNT(*), measuring coverage rather than outcome rate.'
+                    )
+                    return IntentConsistencyResult(
+                        status=IntentConsistencyStatus.CONTRADICTED,
+                        reason_code="RATE_CALCULATION_MISMATCH",
+                        details=det,
+                        mismatched_aggregation="COUNT/COUNT vs AVG/SUM",
+                    )
+
+    # 6b. Check correlation / relationship queries
+    if any(k in q_lower for k in ("correlation", "correlated")) or (
+        "relationship between" in q_lower and not list(ast.find_all(exp.Group))
+    ):
+        has_corr = bool(list(ast.find_all(exp.Corr))) or ("CORR" in aggregations_in_sql)
+        if not has_corr:
+            return IntentConsistencyResult(
+                status=IntentConsistencyStatus.CONTRADICTED,
+                reason_code="CORRELATION_MISMATCH",
+                details=(
+                    "Question requested correlation or relationship analysis, "
+                    "but executed SQL did not compute CORR()."
+                ),
+                mismatched_aggregation="CORR vs non-correlation query",
+            )
+
+    # 7. Check filter direction: detect explicit polarity mismatches in string literals
     # e.g., question mentions "North" only, but SQL has WHERE region = 'South'
     where_nodes = list(ast.find_all(exp.Where))
     if where_nodes:

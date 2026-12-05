@@ -28,6 +28,23 @@ class AnalysisHistoryService:
             return cleaned
         return cleaned[:57].rstrip() + "..."
 
+    def build_conversation_context(
+        self, session: AnalysisSession, max_turns: int = 3
+    ) -> str | None:
+        """Construct concise, bounded conversation history for follow-up question planning."""
+        if not session.runs:
+            return None
+        recent_runs = session.runs[-max_turns:]
+        lines: list[str] = []
+        for r in recent_runs:
+            raw_summary = r.authoritative_answer or (
+                f"Executed SQL: {r.executed_sql}" if r.executed_sql else "Completed"
+            )
+            # Truncate summary to avoid bloating prompt
+            clean_summary = " ".join(raw_summary.strip().split())[:150]
+            lines.append(f"- Previous Question: {r.question}\n  Summary: {clean_summary}")
+        return "\n".join(lines)
+
     async def get_or_create_session(
         self,
         db: AsyncSession,
@@ -44,7 +61,7 @@ class AnalysisHistoryService:
                     AnalysisSession.id == session_id,
                     AnalysisSession.user_id == user_id,
                 )
-                .options(selectinload(AnalysisSession.dataset))
+                .options(selectinload(AnalysisSession.dataset), selectinload(AnalysisSession.runs))
             )
             res = await db.execute(stmt)
             existing = res.scalar_one_or_none()
@@ -67,8 +84,15 @@ class AnalysisHistoryService:
         )
         db.add(new_session)
         await db.commit()
-        await db.refresh(new_session)
-        return new_session
+        # Reload with relationships eagerly loaded to avoid greenlet lazy load errors in asyncpg
+        stmt = (
+            select(AnalysisSession)
+            .where(AnalysisSession.id == new_session.id)
+            .options(selectinload(AnalysisSession.dataset), selectinload(AnalysisSession.runs))
+        )
+        res = await db.execute(stmt)
+        loaded = res.scalar_one()
+        return loaded
 
     async def list_sessions(
         self,
@@ -138,6 +162,7 @@ class AnalysisHistoryService:
                 AnalysisSession.id == session_id,
                 AnalysisSession.user_id == user_id,
             )
+            .execution_options(populate_existing=True)
             .options(selectinload(AnalysisSession.dataset), selectinload(AnalysisSession.runs))
         )
         res = await db.execute(stmt)
@@ -259,11 +284,13 @@ class AnalysisHistoryService:
             response.clarification.model_dump(mode="json") if response.clarification else None
         )
 
+        intent_val = (response.intent or "aggregation")[:255]
+
         run = AnalysisRun(
             session_id=session.id,
             request_id=response.request_id,
             question=response.question,
-            intent=response.intent,
+            intent=intent_val,
             status=response.status,
             authoritative_answer=authoritative,
             executed_sql=response.executed_sql,

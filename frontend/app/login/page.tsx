@@ -6,17 +6,21 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/context/auth-context";
 import { ApiError } from "@/lib/api";
 import { Button } from "@/components/ui/button";
+import { GoogleAuthButton, getOAuthErrorMessage } from "@/components/auth/google-auth-button";
 
 function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const redirectPath = searchParams.get("redirect") || "/dashboard";
+  const oauthError = getOAuthErrorMessage(searchParams.get("oauth_error"));
 
   const { login } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const displayedError = error ?? oauthError;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -65,14 +69,16 @@ function LoginForm() {
         </p>
       </div>
 
-      {error && (
+      {displayedError && (
         <div
           role="alert"
           className="mb-5 rounded-lg border border-destructive/30 bg-destructive/10 p-3.5 text-sm sm:text-[15px] font-medium text-destructive"
         >
-          {error}
+          {displayedError}
         </div>
       )}
+
+      <GoogleAuthButton redirectPath={redirectPath} />
 
       <form onSubmit={handleSubmit} className="space-y-4 sm:space-y-5">
         <div>

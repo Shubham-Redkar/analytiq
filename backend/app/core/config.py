@@ -10,7 +10,7 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,7 +44,11 @@ class Settings(BaseSettings):
     postgres_port: int = Field(default=5433, description="PostgreSQL port.")
     postgres_db: str = Field(default="analytiq_db", description="PostgreSQL database name.")
     postgres_user: str = Field(default="analytiq", description="PostgreSQL username.")
-    postgres_password: str = Field(default="", description="PostgreSQL password.")
+    postgres_password: str = Field(
+        default="",
+        repr=False,
+        description="PostgreSQL password.",
+    )
 
     @property
     def database_url(self) -> str:
@@ -87,11 +91,23 @@ class Settings(BaseSettings):
         return (Path(__file__).resolve().parents[3] / "storage").resolve()
 
     # ------------------------------------------------------------------
-    # CORS
+    # CORS, Trusted Hosts & Security Headers
     # ------------------------------------------------------------------
     cors_origins: list[str] = Field(
         default=["http://localhost:3000", "http://127.0.0.1:3000"],
         description="Allowed CORS origins (comma-separated string or JSON list).",
+    )
+    trusted_hosts: list[str] = Field(
+        default=["localhost", "127.0.0.1", "testserver"],
+        description="Allowed Host header values for TrustedHostMiddleware.",
+    )
+    enable_api_docs: bool = Field(
+        default=False,
+        description="Explicitly expose OpenAPI /docs in production environments.",
+    )
+    rate_limit_enabled: bool = Field(
+        default=True,
+        description="Enable in-process sliding-window rate limiting on sensitive endpoints.",
     )
 
     # ------------------------------------------------------------------
@@ -120,6 +136,37 @@ class Settings(BaseSettings):
     lockout_duration_minutes: int = Field(
         default=15,
         description="Duration of account lockout in minutes.",
+    )
+
+    # ------------------------------------------------------------------
+    # Google OAuth 2.0 / OIDC (M8.1.1)
+    # ------------------------------------------------------------------
+    google_oauth_enabled: bool = Field(
+        default=False,
+        description="Explicitly enable Google OAuth 2.0 / OIDC authentication.",
+    )
+    google_oauth_client_id: str = Field(
+        default="",
+        description="Google Cloud OAuth 2.0 Client ID.",
+    )
+    google_oauth_client_secret: str = Field(
+        default="",
+        repr=False,
+        description="Google Cloud OAuth 2.0 Client Secret.",
+    )
+    google_oauth_redirect_uri: str = Field(
+        default="",
+        description="Exact authorized Google OAuth callback URL.",
+    )
+    google_oauth_transaction_ttl_seconds: int = Field(
+        default=600,
+        ge=60,
+        le=1800,
+        description="Lifetime in seconds for single-use OAuth authorization transactions.",
+    )
+    frontend_base_url: str = Field(
+        default="http://localhost:3000",
+        description="Browser-facing frontend base URL for post-OAuth redirects.",
     )
 
     # ------------------------------------------------------------------
@@ -244,10 +291,10 @@ class Settings(BaseSettings):
             raise ValueError(f"Unsupported LLM provider '{value}'. Must be 'ollama' or 'mock'.")
         return provider
 
-    @field_validator("cors_origins", mode="before")
+    @field_validator("cors_origins", "trusted_hosts", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
-        """Accept a JSON list string, a comma-separated string, or a list of origins."""
+        """Accept a JSON list string, a comma-separated string, or a list of origins/hosts."""
         if isinstance(value, str):
             stripped = value.strip()
             if not stripped:
@@ -258,6 +305,39 @@ class Settings(BaseSettings):
         if isinstance(value, list):
             return [str(v) for v in value]
         return []
+
+    @model_validator(mode="after")
+    def validate_production_security(self) -> "Settings":
+        """Fail fast on insecure settings when running in production mode."""
+        if self.environment == "production":
+            if self.debug:
+                raise ValueError("DEBUG must be False in production environment.")
+            if not self.postgres_password.strip():
+                raise ValueError("POSTGRES_PASSWORD must be configured in production.")
+            if not self.cookie_secure:
+                raise ValueError("COOKIE_SECURE must be True in production (HTTPS required).")
+            if self.llm_provider == "mock":
+                raise ValueError("LLM_PROVIDER cannot be 'mock' in production.")
+            if not self.cors_origins or any(o.strip() == "*" for o in self.cors_origins):
+                raise ValueError("CORS_ORIGINS must be explicit (no wildcard '*') in production.")
+            if not self.trusted_hosts or any(h.strip() == "*" for h in self.trusted_hosts):
+                raise ValueError("TRUSTED_HOSTS must be explicit (no wildcard '*') in production.")
+        if self.google_oauth_enabled:
+            if (
+                not self.google_oauth_client_id.strip()
+                or not self.google_oauth_client_secret.strip()
+                or not self.google_oauth_redirect_uri.strip()
+            ):
+                raise ValueError(
+                    "GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, and "
+                    "GOOGLE_OAUTH_REDIRECT_URI are required when GOOGLE_OAUTH_ENABLED is True."
+                )
+            if self.environment == "production":
+                if not self.google_oauth_redirect_uri.strip().startswith("https://"):
+                    raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must use HTTPS in production.")
+                if not self.frontend_base_url.strip().startswith("https://"):
+                    raise ValueError("FRONTEND_BASE_URL must use HTTPS in production.")
+        return self
 
     # ------------------------------------------------------------------
     # Logging

@@ -4,9 +4,10 @@
 
 export interface AnalyticalResultColumn {
   name: string;
-  duckdb_type: string;
-  python_type: string;
-  nullable: boolean;
+  duckdb_type?: string;
+  type?: string;
+  python_type?: string;
+  nullable?: boolean;
 }
 
 export interface ExecutionEvidence {
@@ -14,7 +15,9 @@ export interface ExecutionEvidence {
   dataset_id: string;
   dataset_snapshot_id: string;
   result_fingerprint: string;
-  execution_duration_ms: number;
+  execution_duration_ms?: number;
+  total_duration_ms?: number;
+  query_duration_ms?: number;
   returned_row_count: number;
   column_names: string[];
   row_count_accurate: boolean;
@@ -45,7 +48,14 @@ export interface VerifiedClaim {
 }
 
 export interface VerificationSummary {
-  status: "verified" | "partially_verified" | "contradicted" | "unverified";
+  status:
+    | "verified"
+    | "partially_verified"
+    | "contradicted"
+    | "unverified"
+    | "insufficient_evidence"
+    | "unsupported"
+    | "invalid_reference";
   total_claims_proposed: number;
   verified_claims_count: number;
   contradicted_claims_count: number;
@@ -90,6 +100,7 @@ export interface WorkflowTraceEvent {
 export interface WorkflowAnalysisResponse {
   request_id: string;
   dataset_id: string;
+  session_id?: string | null;
   status: string;
   question: string;
   intent: string;
@@ -184,4 +195,17 @@ export interface StreamProgressEvent {
   elapsed_ms: number;
   payload?: Record<string, unknown> | null;
   result?: WorkflowAnalysisResponse | null;
+  session_id?: string | null;
+}
+
+export type ConversationItemStatus =
+  "pending" | "processing" | "completed" | "failed" | "cancelled";
+
+export interface ConversationTurn {
+  id: string;
+  question: string;
+  status: ConversationItemStatus;
+  response?: WorkflowAnalysisResponse | null;
+  errorMessage?: string | null;
+  startedAt?: number | null;
 }

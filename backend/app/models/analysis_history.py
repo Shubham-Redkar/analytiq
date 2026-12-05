@@ -97,7 +97,7 @@ class AnalysisRun(Base):
         nullable=False,
     )
     intent: Mapped[str] = mapped_column(
-        String(50),
+        String(255),
         nullable=False,
         default="aggregation",
     )

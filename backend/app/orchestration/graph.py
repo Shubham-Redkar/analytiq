@@ -1,6 +1,7 @@
 """LangGraph StateGraph assembly for the AnalytIQ Multi-Agent Analytical Architecture."""
 
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -8,9 +9,11 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 
 from app.analysis.contracts import (
+    AnalyticalOperation,
     AnalyticalResultColumn,
     PlanStatus,
     SQLValidationCategory,
+    StructuredAnalyticalPlan,
 )
 from app.analysis.evidence import build_execution_evidence
 from app.analysis.planner import AnalyticalPlanner
@@ -32,6 +35,7 @@ from app.orchestration.contracts import (
     IntentCategory,
     OrchestrationStatus,
     WorkflowNodeName,
+    sanitize_user_error_message,
 )
 from app.orchestration.grounding import ground_question_in_schema
 from app.orchestration.state import WorkflowState
@@ -39,6 +43,40 @@ from app.orchestration.tracing import WorkflowTracer
 from app.verification.service import EvidenceVerificationService
 
 logger = logging.getLogger(__name__)
+
+
+def is_missing_values_overview_question(question: str) -> bool:
+    """Detect column-level missing-value or data-completeness overview questions."""
+    q = question.strip().lower()
+    if not re.search(r"\b(missing|null|nulls|nan|empty|incomplete|completeness)\b", q):
+        return False
+    if re.search(
+        r"\b(which|what)\s+columns?\b|\bby\s+column\b|\bacross\s+(all\s+)?columns?\b"
+        r"|\bper\s+column\b|\bdata\s+completeness\b|\bmissing\s+values?\s+summary\b",
+        q,
+    ):
+        return True
+    if re.search(r"\b(show|list|find|check|summarize|report)\b.*\b(missing|null)\b", q):
+        if not re.search(r"\bhow\s+many\b|\bwhere\b|\brecords?\s+with\b|\brows?\s+with\b", q):
+            return True
+    return False
+
+
+def wants_all_columns_in_missing_overview(question: str) -> bool:
+    """Return True when the user explicitly requests all columns including zero-missing ones."""
+    q = question.strip().lower()
+    return bool(
+        re.search(r"\b(all\s+columns?|every\s+column|including\s+zero|zero\s+missing)\b", q)
+    )
+
+
+def _build_missing_chunk_sql(columns: list[str], offset: int = 0) -> str:
+    """Build a safe DuckDB SELECT counting total rows and nulls for a chunk of columns."""
+    selects = ["COUNT(*) AS total_rows"]
+    for idx, col in enumerate(columns):
+        escaped = col.replace('"', '""')
+        selects.append(f'COUNT(*) - COUNT("{escaped}") AS m_{offset + idx}')
+    return f"SELECT {', '.join(selects)} FROM dataset"  # noqa: S608
 
 
 def build_analytical_workflow_graph(
@@ -164,6 +202,29 @@ def build_analytical_workflow_graph(
                 "Please generate a compliant read-only DuckDB SQL query."
             )
 
+        if not feedback and is_missing_values_overview_question(question) and ctx.columns:
+            first_chunk = [c.name for c in ctx.columns[:20]]
+            plan = StructuredAnalyticalPlan(
+                status=PlanStatus.READY,
+                intent="Analyze missing values across dataset columns",
+                operation=AnalyticalOperation.DESCRIPTIVE_STATISTICS,
+                referenced_columns=[c.name for c in ctx.columns],
+                sql=_build_missing_chunk_sql(first_chunk, offset=0),
+            )
+            duration_ms = (time.monotonic() - t0) * 1000
+            tracer.record(
+                node=WorkflowNodeName.PLANNER,
+                action="generate_deterministic_missing_plan",
+                duration_ms=duration_ms,
+                llm_called=False,
+                details={"plan_status": plan.status.value, "has_sql": True},
+            )
+            return {
+                "plan": plan,
+                "step_count": state.get("step_count", 0) + 1,
+                "trace_events": tracer.get_events(),
+            }
+
         if not budget.can_make_llm_call():
             tracer.record(
                 node=WorkflowNodeName.PLANNER,
@@ -193,19 +254,24 @@ def build_analytical_workflow_graph(
                 plan, _meta = await planner.plan(
                     question=question,
                     context=ctx,
+                    conversation_context=state.get("conversation_context"),
                 )
         except Exception as e:
             duration_ms = (time.monotonic() - t0) * 1000
+            logger.exception("Analytical planner failed: %s", e)
             tracer.record(
                 node=WorkflowNodeName.PLANNER,
                 action="generate_plan_error",
                 duration_ms=duration_ms,
                 status="error",
-                details={"error": str(e)},
+                details={"error": sanitize_user_error_message(str(e))},
             )
             return {
                 "status": OrchestrationStatus.FAILED,
-                "error_message": f"Analytical planner failed: {e}",
+                "error_message": (
+                    "Unable to prepare the analytical query. "
+                    "Please try again or rephrase your question."
+                ),
                 "trace_events": tracer.get_events(),
             }
 
@@ -248,7 +314,7 @@ def build_analytical_workflow_graph(
                 "trace_events": tracer.get_events(),
             }
 
-        val_result = validator.validate(sql=plan.sql, context=ctx)
+        val_result = validator.validate(sql=plan.sql, context=ctx, question=state.get("question"))
         duration_ms = (time.monotonic() - t0) * 1000
 
         tracer.record(
@@ -271,9 +337,18 @@ def build_analytical_workflow_graph(
 
         if val_result.is_valid:
             update["validated_sql"] = val_result.normalized_sql or plan.sql
+            # Clear any stale validation error from prior correction attempts
+            update["status"] = OrchestrationStatus.COMPLETED
+            update["error_message"] = None
         else:
             update["status"] = OrchestrationStatus.VALIDATION_REJECTED
-            update["error_message"] = val_result.error_message
+            update["error_message"] = sanitize_user_error_message(
+                val_result.error_message,
+                fallback=(
+                    "Unable to complete this analysis. "
+                    "The analytical query could not be prepared successfully."
+                ),
+            )
 
         return update
 
@@ -301,17 +376,69 @@ def build_analytical_workflow_graph(
             }
 
         try:
-            (
-                col_names,
-                col_types,
-                rows,
-                query_duration_ms,
-                is_truncated,
-            ) = await executor.execute_query(
-                parquet_path=Path(parquet_path_str),
-                approved_sql=sql,
-                timeout_seconds=remaining_time,
-            )
+            if is_missing_values_overview_question(state["question"]) and ctx.columns:
+                all_col_names = [c.name for c in ctx.columns]
+                chunk_size = 20
+                missing_counts: dict[str, int] = {}
+                total_rows_measured = 0
+                query_duration_ms = 0.0
+                for start_idx in range(0, len(all_col_names), chunk_size):
+                    chunk = all_col_names[start_idx : start_idx + chunk_size]
+                    chunk_sql = _build_missing_chunk_sql(chunk, offset=start_idx)
+                    chunk_val = validator.validate(
+                        sql=chunk_sql, context=ctx, question=state.get("question")
+                    )
+                    if not chunk_val.is_valid:
+                        raise QueryExecutionError(
+                            chunk_val.error_message or "Missing-value query failed validation."
+                        )
+                    (
+                        _c_names,
+                        _c_types,
+                        c_rows,
+                        c_dur_ms,
+                        _c_trunc,
+                    ) = await executor.execute_query(
+                        parquet_path=Path(parquet_path_str),
+                        approved_sql=chunk_val.normalized_sql or chunk_sql,
+                        timeout_seconds=remaining_time,
+                    )
+                    query_duration_ms += c_dur_ms
+                    if c_rows:
+                        total_rows_measured = int(c_rows[0][0] or 0)
+                        for i, col_nm in enumerate(chunk):
+                            missing_counts[col_nm] = int(c_rows[0][i + 1] or 0)
+
+                include_zero = wants_all_columns_in_missing_overview(state["question"])
+                normalized_rows: list[list[Any]] = []
+                for col_nm in all_col_names:
+                    cnt = missing_counts.get(col_nm, 0)
+                    if not include_zero and cnt == 0:
+                        continue
+                    pct = (
+                        round((cnt / total_rows_measured) * 100.0, 2)
+                        if total_rows_measured > 0
+                        else 0.0
+                    )
+                    normalized_rows.append([col_nm, cnt, pct])
+
+                normalized_rows.sort(key=lambda r: (-int(r[1]), str(r[0]).lower()))
+                col_names = ["column_name", "missing_count", "missing_percentage"]
+                col_types = ["VARCHAR", "BIGINT", "DOUBLE"]
+                rows = normalized_rows
+                is_truncated = False
+            else:
+                (
+                    col_names,
+                    col_types,
+                    rows,
+                    query_duration_ms,
+                    is_truncated,
+                ) = await executor.execute_query(
+                    parquet_path=Path(parquet_path_str),
+                    approved_sql=sql,
+                    timeout_seconds=remaining_time,
+                )
             duration_ms = (time.monotonic() - t0) * 1000
 
             col_defs = [
@@ -360,50 +487,60 @@ def build_analytical_workflow_graph(
                 "truncated": is_truncated,
                 "evidence": evidence,
                 "status": OrchestrationStatus.COMPLETED,
+                "error_message": None,
                 "step_count": state.get("step_count", 0) + 1,
                 "trace_events": tracer.get_events(),
             }
 
         except QueryTimeoutError as e:
             duration_ms = (time.monotonic() - t0) * 1000
+            logger.warning("Query timeout: %s", e)
             tracer.record(
                 node=WorkflowNodeName.EXECUTOR,
                 action="execute_timeout",
                 duration_ms=duration_ms,
                 status="timeout",
-                details={"error": str(e)},
+                details={"error": sanitize_user_error_message(str(e))},
             )
             return {
                 "status": OrchestrationStatus.TIMEOUT,
-                "error_message": str(e),
+                "error_message": (
+                    "The analytical query exceeded the execution time limit. "
+                    "Try narrowing your question."
+                ),
                 "trace_events": tracer.get_events(),
             }
         except QueryResourceLimitError as e:
             duration_ms = (time.monotonic() - t0) * 1000
+            logger.warning("Query resource limit exceeded: %s", e)
             tracer.record(
                 node=WorkflowNodeName.EXECUTOR,
                 action="execute_resource_limit",
                 duration_ms=duration_ms,
                 status="resource_limit_exceeded",
-                details={"error": str(e)},
+                details={"error": sanitize_user_error_message(str(e))},
             )
             return {
                 "status": OrchestrationStatus.FAILED,
-                "error_message": str(e),
+                "error_message": "The analytical query exceeded system memory or row limits.",
                 "trace_events": tracer.get_events(),
             }
         except (QueryExecutionError, Exception) as e:
             duration_ms = (time.monotonic() - t0) * 1000
+            logger.exception("Query execution failed: %s", e)
             tracer.record(
                 node=WorkflowNodeName.EXECUTOR,
                 action="execute_error",
                 duration_ms=duration_ms,
                 status="error",
-                details={"error": str(e)},
+                details={"error": sanitize_user_error_message(str(e))},
             )
             return {
                 "status": OrchestrationStatus.FAILED,
-                "error_message": str(e),
+                "error_message": (
+                    "Unable to execute the analytical query against this dataset. "
+                    "Please try rephrasing your question."
+                ),
                 "trace_events": tracer.get_events(),
             }
 
@@ -553,6 +690,7 @@ def build_analytical_workflow_graph(
             SQLValidationCategory.SYNTAX_ERROR,
             SQLValidationCategory.UNKNOWN_COLUMN,
             SQLValidationCategory.UNAPPROVED_FUNCTION,
+            SQLValidationCategory.SEMANTIC_ERROR,
         )
         if eligible_for_correction and budget.can_attempt_correction():
             budget.record_correction()

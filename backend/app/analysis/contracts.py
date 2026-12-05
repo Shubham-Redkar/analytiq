@@ -98,6 +98,7 @@ class SQLValidationCategory(StrEnum):
     UNAPPROVED_FUNCTION = "unapproved_function"
     COMPLEXITY_LIMIT_EXCEEDED = "complexity_limit_exceeded"
     RESOURCE_VIOLATION = "resource_violation"
+    SEMANTIC_ERROR = "semantic_error"
 
 
 class SQLValidationResult(BaseModel):

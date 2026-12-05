@@ -12,6 +12,7 @@ function AnalysisContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const requestedDatasetId = searchParams.get("dataset_id");
+  const requestedSessionId = searchParams.get("session_id");
 
   const [datasets, setDatasets] = useState<Dataset[]>([]);
   const [datasetsLoading, setDatasetsLoading] = useState(true);
@@ -57,7 +58,13 @@ function AnalysisContent() {
     );
   }
 
-  return <AnalysisWorkspace initialDatasets={datasets} selectedDatasetId={requestedDatasetId} />;
+  return (
+    <AnalysisWorkspace
+      initialDatasets={datasets}
+      selectedDatasetId={requestedDatasetId}
+      initialSessionId={requestedSessionId}
+    />
+  );
 }
 
 export default function AnalysisPage() {
