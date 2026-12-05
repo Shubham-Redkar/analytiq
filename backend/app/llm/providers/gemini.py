@@ -1,7 +1,5 @@
 """Google Gemini API client implementation using the official google-genai SDK."""
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
@@ -98,7 +96,7 @@ class GeminiProvider(LLMProvider):
         self,
         *,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         connect_timeout: float = 5.0,
         request_timeout: float = 120.0,
         max_retries: int = 1,
@@ -114,6 +112,9 @@ class GeminiProvider(LLMProvider):
         self.request_timeout = request_timeout
         self.max_retries = max_retries
         self._own_client = client is None
+        self._last_generation_status: str | None = None
+        self._last_generation_error: str | None = None
+        self._last_generation_at: float = 0.0
         self._client: Any = client or genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
@@ -193,12 +194,16 @@ class GeminiProvider(LLMProvider):
                     timeout=remaining,
                 )
                 duration_ms = (time.perf_counter() - start_time) * 1000.0
-                return self._parse_response(
+                parsed_resp = self._parse_response(
                     response=response,
                     target_model=target_model,
                     duration_ms=duration_ms,
                     attempts=attempts,
                 )
+                self._last_generation_status = "verified"
+                self._last_generation_error = None
+                self._last_generation_at = time.monotonic()
+                return parsed_resp
 
             except asyncio.CancelledError:
                 raise
@@ -208,19 +213,35 @@ class GeminiProvider(LLMProvider):
                     provider="gemini",
                 )
                 last_exception.__cause__ = exc
+                self._record_generation_failure("transient_error", last_exception.message)
                 if attempts > self.max_retries:
                     raise last_exception from exc
             except errors.APIError as exc:
-                mapped, retryable = self._classify_api_error(exc, target_model)
+                mapped, retryable, retry_after = self._classify_api_error(exc, target_model)
                 last_exception = mapped
+                if isinstance(mapped, LLMModelUnavailableError):
+                    self._record_generation_failure("model_restricted", mapped.message)
+                elif isinstance(mapped, LLMAuthenticationError):
+                    self._record_generation_failure("auth_error", mapped.message)
+                elif isinstance(mapped, LLMRateLimitError):
+                    self._record_generation_failure("quota_exhausted", mapped.message)
+                elif isinstance(mapped, (LLMProviderOverloadError, LLMProviderUnavailableError)):
+                    self._record_generation_failure("transient_error", mapped.message)
                 if not retryable or attempts > self.max_retries:
                     raise mapped from exc
+                if retry_after is not None:
+                    remaining_after = timeout_val - (time.perf_counter() - start_time)
+                    if remaining_after <= retry_after + 0.5:
+                        raise mapped from exc
+                    await asyncio.sleep(retry_after)
+                    continue
             except (httpx.HTTPError, OSError) as exc:
                 last_exception = LLMProviderUnavailableError(
                     f"Gemini network error: {type(exc).__name__}",
                     provider="gemini",
                 )
                 last_exception.__cause__ = exc
+                self._record_generation_failure("transient_error", last_exception.message)
                 if attempts > self.max_retries:
                     raise last_exception from exc
 
@@ -239,9 +260,21 @@ class GeminiProvider(LLMProvider):
 
     def _classify_api_error(
         self, exc: errors.APIError, target_model: str
-    ) -> tuple[Exception, bool]:
+    ) -> tuple[Exception, bool, float | None]:
         code = getattr(exc, "code", None)
-        msg_lower = str(getattr(exc, "message", "") or str(exc)).lower()
+        msg_lower = (getattr(exc, "message", "") or str(exc)).lower()
+        retry_after: float | None = None
+        resp_obj = getattr(exc, "response", None)
+        headers = getattr(resp_obj, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw_ra = headers.get("retry-after") or headers.get("Retry-After")
+            if raw_ra is not None:
+                try:
+                    parsed_ra = float(raw_ra)
+                    if 0.0 < parsed_ra <= 60.0:
+                        retry_after = parsed_ra
+                except (TypeError, ValueError):
+                    retry_after = None
 
         if code in (401, 403):
             return (
@@ -250,6 +283,7 @@ class GeminiProvider(LLMProvider):
                     provider="gemini",
                 ),
                 False,
+                None,
             )
         if code == 404:
             return (
@@ -258,14 +292,19 @@ class GeminiProvider(LLMProvider):
                     provider="gemini",
                 ),
                 False,
+                None,
             )
         if code == 429 or "resource_exhausted" in msg_lower or "quota" in msg_lower:
+            is_daily_exhausted = any(
+                marker in msg_lower for marker in ("per day", "daily", "rpd", "requests_per_day")
+            )
             return (
                 LLMRateLimitError(
                     "Gemini rate limit or quota exceeded. Please retry shortly.",
                     provider="gemini",
                 ),
-                True,
+                not is_daily_exhausted,
+                retry_after if not is_daily_exhausted else None,
             )
         if code == 400:
             if "token" in msg_lower or "context" in msg_lower or "too large" in msg_lower:
@@ -275,6 +314,7 @@ class GeminiProvider(LLMProvider):
                         provider="gemini",
                     ),
                     False,
+                    None,
                 )
             return (
                 LLMInvalidResponseError(
@@ -282,6 +322,7 @@ class GeminiProvider(LLMProvider):
                     provider="gemini",
                 ),
                 False,
+                None,
             )
         if code in (500, 502, 503, 504):
             return (
@@ -290,6 +331,7 @@ class GeminiProvider(LLMProvider):
                     provider="gemini",
                 ),
                 True,
+                retry_after,
             )
         return (
             LLMProviderUnavailableError(
@@ -297,6 +339,7 @@ class GeminiProvider(LLMProvider):
                 provider="gemini",
             ),
             False,
+            None,
         )
 
     def _parse_response(
@@ -360,20 +403,59 @@ class GeminiProvider(LLMProvider):
             metadata=metadata,
         )
 
+    def _record_generation_failure(self, status: str, message: str) -> None:
+        self._last_generation_status = status
+        self._last_generation_error = message
+        self._last_generation_at = time.monotonic()
+
     async def health_check(self) -> LLMHealthStatus:
-        """Lightweight metadata check via models.get (zero billable generation calls)."""
+        """Lightweight metadata check via models.get combined with recent generation status."""
         probe_timeout = min(self.connect_timeout, 5.0)
         try:
             await asyncio.wait_for(
                 self._client.aio.models.get(model=self.model),
                 timeout=probe_timeout,
             )
+            now = time.monotonic()
+            gen_status = self._last_generation_status
+            gen_age = now - self._last_generation_at
+            if gen_status in ("model_restricted", "auth_error") and gen_age < 600.0:
+                return LLMHealthStatus(
+                    available=False,
+                    provider="gemini",
+                    model=self.model,
+                    status=gen_status,
+                    error=self._last_generation_error,
+                    metadata={
+                        "processing_mode": "cloud",
+                        "metadata_available": True,
+                        "generation_status": gen_status,
+                    },
+                )
+            if gen_status == "quota_exhausted" and gen_age < 120.0:
+                return LLMHealthStatus(
+                    available=False,
+                    provider="gemini",
+                    model=self.model,
+                    status="quota_exhausted",
+                    error=self._last_generation_error,
+                    metadata={
+                        "processing_mode": "cloud",
+                        "metadata_available": True,
+                        "generation_status": "quota_exhausted",
+                    },
+                )
+            reported_gen = "verified" if gen_status == "verified" else "unverified"
             return LLMHealthStatus(
                 available=True,
                 provider="gemini",
                 model=self.model,
                 status="ready",
-                metadata={"processing_mode": "cloud"},
+                metadata={
+                    "processing_mode": "cloud",
+                    "metadata_available": True,
+                    "generation_status": reported_gen,
+                },
             )
         except errors.APIError as exc:
             code = getattr(exc, "code", None)

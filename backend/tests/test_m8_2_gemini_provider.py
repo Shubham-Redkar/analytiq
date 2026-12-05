@@ -90,7 +90,7 @@ class _FakeAsyncModels:
     async def get(self, **kwargs: Any) -> Any:
         if self._health_handler is not None:
             return await self._health_handler(**kwargs)
-        return SimpleNamespace(name=kwargs.get("model", "gemini-2.5-flash"))
+        return SimpleNamespace(name=kwargs.get("model", "gemini-3.5-flash-lite"))
 
 
 class _FakeGeminiClient:
@@ -110,7 +110,7 @@ def test_gemini_config_and_factory_validation() -> None:
         Settings(
             _env_file=None,  # type: ignore[call-arg]
             llm_provider="gemini",
-            llm_model="gemini-2.5-flash",
+            llm_model="gemini-3.5-flash-lite",
             gemini_api_key="",
         )
 
@@ -162,11 +162,11 @@ def test_gemini_config_and_factory_validation() -> None:
 def test_env_var_precedence_overrides_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exported environment variables override Settings defaults."""
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
-    monkeypatch.setenv("LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("LLM_MODEL", "gemini-3.5-flash-lite")
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaEnvPrecedenceTestKey")
     cfg = Settings(_env_file=None)  # type: ignore[call-arg]
     assert cfg.llm_provider == "gemini"
-    assert cfg.llm_model == "gemini-2.5-flash"
+    assert cfg.llm_model == "gemini-3.5-flash-lite"
     assert cfg.gemini_api_key.get_secret_value() == "AIzaEnvPrecedenceTestKey"
 
 
@@ -176,11 +176,11 @@ async def test_status_endpoint_accuracy_and_no_silent_fallback(client: AsyncClie
     from app.main import app
 
     async def ok_get(**kwargs: Any) -> Any:
-        return SimpleNamespace(name="gemini-2.5-flash")
+        return SimpleNamespace(name="gemini-3.5-flash-lite")
 
     healthy_provider = GeminiProvider(
         api_key="AIzaSecretKeyNeverExposed",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         client=_FakeGeminiClient(handler=lambda **_: None, health_handler=ok_get),
     )
     app.dependency_overrides[get_llm_provider] = lambda: healthy_provider
@@ -190,7 +190,7 @@ async def test_status_endpoint_accuracy_and_no_silent_fallback(client: AsyncClie
         body = resp.json()
         assert body["analysis_available"] is True
         assert body["provider"] == "gemini"
-        assert body["model"] == "gemini-2.5-flash"
+        assert body["model"] == "gemini-3.5-flash-lite"
         assert body["processing_mode"] == "cloud"
         assert body["status"] == "ready"
         assert "AIzaSecretKeyNeverExposed" not in resp.text
@@ -266,7 +266,7 @@ async def test_gemini_provider_generation_usage_and_lifecycle() -> None:
     fake_client = _FakeGeminiClient(handler=handler)
     provider = GeminiProvider(
         api_key="AIzaTestKey",
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         client=fake_client,
     )
     req = LLMRequest(
@@ -274,7 +274,7 @@ async def test_gemini_provider_generation_usage_and_lifecycle() -> None:
             ChatMessage(role=MessageRole.SYSTEM, content="System instructions."),
             ChatMessage(role=MessageRole.USER, content="How many rows?"),
         ],
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         temperature=0.0,
         max_tokens=1024,
         response_schema=PLAN_JSON_SCHEMA,
@@ -282,7 +282,7 @@ async def test_gemini_provider_generation_usage_and_lifecycle() -> None:
     resp = await provider.generate(req)
 
     assert resp.provider == "gemini"
-    assert resp.model == "gemini-2.5-flash"
+    assert resp.model == "gemini-3.5-flash-lite"
     assert resp.input_tokens == 150
     assert resp.output_tokens == 42
     assert resp.metadata["total_tokens"] == 210
@@ -524,7 +524,7 @@ async def test_gemini_planner_and_langgraph_orchestration_integration(tmp_path: 
     cfg = Settings(
         _env_file=None,  # type: ignore[call-arg]
         llm_provider="gemini",
-        llm_model="gemini-2.5-flash",
+        llm_model="gemini-3.5-flash-lite",
         gemini_api_key="AIzaTestOrchestrationKey",
     )
     provider = create_llm_provider(cfg, client=fake_client)
@@ -571,7 +571,7 @@ async def test_gemini_planner_and_langgraph_orchestration_integration(tmp_path: 
     )
     assert result["status"] == OrchestrationStatus.COMPLETED
     assert result["evidence"].provider == "gemini"
-    assert result["evidence"].model == "gemini-2.5-flash"
+    assert result["evidence"].model == "gemini-3.5-flash-lite"
     assert len(result["query_rows"]) == 2
     assert any(ev.node == "planner" and ev.tokens_used == 130 for ev in tracer.get_events())
 
@@ -595,3 +595,115 @@ async def test_gemini_planner_and_langgraph_orchestration_integration(tmp_path: 
     )
     assert err_res["status"] == OrchestrationStatus.FAILED
     assert "rate limit" in (err_res["error_message"] or "").lower()
+
+
+async def test_gemini_daily_quota_no_retry_and_backoff_cancellation() -> None:
+    """Confirmed daily quota is not retried; cancellation during backoff stops cleanly."""
+    req = LLMRequest(
+        messages=[
+            ChatMessage(role=MessageRole.SYSTEM, content="Sys"),
+            ChatMessage(role=MessageRole.USER, content="Q1"),
+            ChatMessage(role=MessageRole.ASSISTANT, content="A1"),
+            ChatMessage(role=MessageRole.USER, content="Q2"),
+        ],
+        model="gemini-2.5-flash",
+        temperature=0.2,
+        max_tokens=512,
+        timeout_seconds=10.0,
+    )
+
+    daily_calls = 0
+
+    async def daily_quota(**kwargs: Any) -> Any:
+        nonlocal daily_calls
+        daily_calls += 1
+        # Verify message role conversion (system extracted, assistant -> model)
+        assert len(kwargs["contents"]) == 3
+        assert kwargs["contents"][1].role == "model"
+        assert kwargs["config"].temperature == 0.2
+        assert kwargs["config"].max_output_tokens == 512
+        raise errors.ClientError(
+            429, {"error": {"message": "RESOURCE_EXHAUSTED: Requests per day (RPD) limit reached"}}
+        )
+
+    p_daily = GeminiProvider(
+        api_key="k",
+        max_retries=2,
+        client=_FakeGeminiClient(handler=daily_quota),
+    )
+    with pytest.raises(LLMRateLimitError):
+        await p_daily.generate(req)
+    assert daily_calls == 1
+
+    # Cancellation during retry backoff after a transient 503
+    backoff_calls = 0
+
+    async def server_503(**kwargs: Any) -> Any:
+        nonlocal backoff_calls
+        backoff_calls += 1
+        raise errors.ServerError(503, {"error": {"message": "Temporarily unavailable"}})
+
+    p_backoff = GeminiProvider(
+        api_key="k",
+        max_retries=2,
+        client=_FakeGeminiClient(handler=server_503),
+    )
+    task = asyncio.create_task(p_backoff.generate(req))
+    await asyncio.sleep(0.15)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert backoff_calls == 1
+
+
+async def test_metadata_readiness_vs_generation_restriction_health_check() -> None:
+    """Reproduce models.get succeeding while generate_content returns 404 model restriction."""
+    gen_calls = 0
+
+    async def restricted_gen(**kwargs: Any) -> Any:
+        nonlocal gen_calls
+        gen_calls += 1
+        raise errors.ClientError(
+            404,
+            {
+                "error": {
+                    "code": 404,
+                    "message": (
+                        "This model models/gemini-2.5-flash is no longer available to new users."
+                    ),
+                }
+            },
+        )
+
+    async def ok_meta(**kwargs: Any) -> Any:
+        return SimpleNamespace(name="models/gemini-2.5-flash")
+
+    provider = GeminiProvider(
+        api_key="AIzaSecretNeverLeaked",
+        model="gemini-2.5-flash",
+        max_retries=2,
+        client=_FakeGeminiClient(handler=restricted_gen, health_handler=ok_meta),
+    )
+
+    # Before generation: metadata ok, generation unverified
+    h_before = await provider.health_check()
+    assert h_before.available is True
+    assert h_before.metadata["metadata_available"] is True
+    assert h_before.metadata["generation_status"] == "unverified"
+
+    # Generation fails with 404 -> no retry, no silent fallback, no secret leak
+    req = LLMRequest(
+        messages=[ChatMessage(role=MessageRole.USER, content="Count rows")],
+        model="gemini-2.5-flash",
+    )
+    with pytest.raises(LLMModelUnavailableError) as exc_info:
+        await provider.generate(req)
+    assert gen_calls == 1
+    assert "AIzaSecretNeverLeaked" not in str(exc_info.value)
+
+    # Subsequent health check reflects model_restricted even though models.get succeeds
+    h_after = await provider.health_check()
+    assert h_after.available is False
+    assert h_after.status == "model_restricted"
+    assert h_after.metadata["metadata_available"] is True
+    assert h_after.metadata["generation_status"] == "model_restricted"
