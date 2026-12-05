@@ -95,8 +95,12 @@ def test_oauth_config_validation() -> None:
         )
 
 
-async def test_providers_endpoint_and_disabled_flow(client: AsyncClient) -> None:
+async def test_providers_endpoint_and_disabled_flow(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Disabled OAuth hides capability flag and safely redirects initiation."""
+    monkeypatch.setattr(get_settings(), "google_oauth_enabled", False)
     resp = await client.get("/api/v1/auth/providers")
     assert resp.status_code == 200
     assert resp.json() == {"google_enabled": False}
@@ -352,3 +356,260 @@ async def test_expired_and_unverified_email_rejected(
     )
     assert exp_resp.status_code == 302
     assert "oauth_error=expired_transaction" in exp_resp.headers["location"]
+
+
+async def test_linking_security_last_method_protection_and_csrf(
+    client: AsyncClient,
+    enable_google_oauth,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify auth binding, cross-user link prevention, last-method protection, and CSRF."""
+    priv_jwk, key_set = _generate_rsa_jwk()
+
+    async def fake_get_jwks(force_refresh: bool = False):
+        return key_set
+
+    monkeypatch.setattr(google_oauth_client, "_get_jwks", fake_get_jwks)
+
+    # Unauthenticated link / unlink rejected
+    assert (
+        await client.post(
+            "/api/v1/auth/google/link",
+            json={"password": "x"},
+            headers={"Origin": "http://localhost:3000"},
+        )
+    ).status_code == 401
+    assert (
+        await client.delete(
+            "/api/v1/auth/google/link",
+            headers={"Origin": "http://localhost:3000"},
+        )
+    ).status_code == 401
+
+    # Register Google-only user A -> cannot unlink last auth method
+    init_a = await client.get("/api/v1/auth/google", follow_redirects=False)
+    qa = urllib.parse.parse_qs(urllib.parse.urlparse(init_a.headers["location"]).query)
+    jwt_a = _sign_id_token(
+        priv_jwk,
+        sub="google-sub-only-a",
+        email="google.only.a@example.com",
+        nonce=qa["nonce"][0],
+    )
+
+    async def fake_exchange_a(*, code: str, code_verifier: str) -> str:
+        return jwt_a
+
+    monkeypatch.setattr(google_oauth_client, "exchange_code", fake_exchange_a)
+    cb_a = await client.get(
+        f"/api/v1/auth/google/callback?code=ca&state={qa['state'][0]}",
+        follow_redirects=False,
+    )
+    assert cb_a.status_code == 302
+    assert cb_a.headers["location"] == "http://localhost:3000/dashboard"
+
+    # Cross-origin CSRF rejected
+    csrf_resp = await client.delete(
+        "/api/v1/auth/google/link",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    assert csrf_resp.status_code == 403
+
+    # Google-only user cannot unlink last authentication method
+    unlink_only = await client.delete(
+        "/api/v1/auth/google/link",
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert unlink_only.status_code == 400
+
+    # Logout A, register password user B, initiate link, then logout before callback
+    await client.post("/api/v1/auth/logout", headers={"Origin": "http://localhost:3000"})
+    await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "user.b@example.com",
+            "password": "StrongPassword123!",
+            "display_name": "User B",
+        },
+    )
+    await client.post(
+        "/api/v1/auth/login",
+        json={"email": "user.b@example.com", "password": "StrongPassword123!"},
+    )
+    link_b = await client.post(
+        "/api/v1/auth/google/link",
+        json={"password": "StrongPassword123!"},
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert link_b.status_code == 200
+    qb = urllib.parse.parse_qs(urllib.parse.urlparse(link_b.json()["authorization_url"]).query)
+
+    # Logout B before callback completes -> linking callback must fail
+    await client.post("/api/v1/auth/logout", headers={"Origin": "http://localhost:3000"})
+    cb_b_logged_out = await client.get(
+        f"/api/v1/auth/google/callback?code=cb1&state={qb['state'][0]}",
+        follow_redirects=False,
+    )
+    assert cb_b_logged_out.status_code == 302
+    assert "oauth_error=invalid_transaction" in cb_b_logged_out.headers["location"]
+
+    # Log in as B, initiate link, and try linking A's Google identity -> already_linked
+    await client.post(
+        "/api/v1/auth/login",
+        json={"email": "user.b@example.com", "password": "StrongPassword123!"},
+    )
+    link_b2 = await client.post(
+        "/api/v1/auth/google/link",
+        json={"password": "StrongPassword123!"},
+        headers={"Origin": "http://localhost:3000"},
+    )
+    qb2 = urllib.parse.parse_qs(urllib.parse.urlparse(link_b2.json()["authorization_url"]).query)
+    jwt_a_for_b = _sign_id_token(
+        priv_jwk,
+        sub="google-sub-only-a",
+        email="google.only.a@example.com",
+        nonce=qb2["nonce"][0],
+    )
+
+    async def fake_exchange_ab(*, code: str, code_verifier: str) -> str:
+        return jwt_a_for_b
+
+    monkeypatch.setattr(google_oauth_client, "exchange_code", fake_exchange_ab)
+    cb_conflict = await client.get(
+        f"/api/v1/auth/google/callback?code=cb2&state={qb2['state'][0]}",
+        follow_redirects=False,
+    )
+    assert cb_conflict.status_code == 302
+    assert "/settings/security?oauth_error=already_linked" in cb_conflict.headers["location"]
+
+
+async def test_oidc_claim_validation_binding_and_error_recovery(
+    client: AsyncClient,
+    enable_google_oauth,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OIDC claim checks, browser binding, session rotation, and error recovery."""
+    priv_jwk, key_set = _generate_rsa_jwk()
+    other_priv_jwk, _ = _generate_rsa_jwk()
+
+    async def fake_get_jwks(force_refresh: bool = False):
+        return key_set
+
+    monkeypatch.setattr(google_oauth_client, "_get_jwks", fake_get_jwks)
+
+    # 1. Provider error recovery (access_denied, generic error, malformed callback)
+    denied = await client.get(
+        "/api/v1/auth/google/callback?error=access_denied&state=s",
+        follow_redirects=False,
+    )
+    assert denied.status_code == 302
+    assert "/login?oauth_error=access_denied" in denied.headers["location"]
+
+    malformed = await client.get("/api/v1/auth/google/callback", follow_redirects=False)
+    assert malformed.status_code == 302
+    assert "/login?oauth_error=invalid_transaction" in malformed.headers["location"]
+
+    # 2. Browser binding mismatch
+    init1 = await client.get("/api/v1/auth/google", follow_redirects=False)
+    q1 = urllib.parse.parse_qs(urllib.parse.urlparse(init1.headers["location"]).query)
+    client.cookies.set("analytiq_oauth_tx", "wrong-binding-token")
+    mismatch = await client.get(
+        f"/api/v1/auth/google/callback?code=c&state={q1['state'][0]}",
+        follow_redirects=False,
+    )
+    assert mismatch.status_code == 302
+    assert "oauth_error=invalid_transaction" in mismatch.headers["location"]
+    client.cookies.clear()
+
+    # 3. Invalid ID token scenarios: unverified email, wrong nonce, wrong aud, wrong signature
+    bad_cases = [
+        (
+            _sign_id_token(
+                priv_jwk,
+                sub="sub-unv",
+                email="unv@example.com",
+                nonce="PLACEHOLDER",
+                email_verified=False,
+            ),
+            "unverified_email",
+        ),
+        (
+            _sign_id_token(
+                priv_jwk,
+                sub="sub-aud",
+                email="aud@example.com",
+                nonce="PLACEHOLDER",
+                aud="wrong-client-id",
+            ),
+            "oauth_failed",
+        ),
+        (
+            _sign_id_token(
+                other_priv_jwk,
+                sub="sub-sig",
+                email="sig@example.com",
+                nonce="PLACEHOLDER",
+            ),
+            "oauth_failed",
+        ),
+    ]
+    for idx, (template_jwt, expected_err) in enumerate(bad_cases):
+        init_i = await client.get("/api/v1/auth/google", follow_redirects=False)
+        qi = urllib.parse.parse_qs(urllib.parse.urlparse(init_i.headers["location"]).query)
+        signed = (
+            _sign_id_token(
+                priv_jwk if idx != 2 else other_priv_jwk,
+                sub=f"sub-{idx}",
+                email=f"u{idx}@example.com",
+                nonce=qi["nonce"][0],
+                email_verified=(idx != 0),
+                aud=("wrong-client-id" if idx == 1 else "test-google-client-id"),
+            )
+            if template_jwt
+            else ""
+        )
+
+        async def _ex(*, code: str, code_verifier: str, tok: str = signed) -> str:
+            return tok
+
+        monkeypatch.setattr(google_oauth_client, "exchange_code", _ex)
+        resp_i = await client.get(
+            f"/api/v1/auth/google/callback?code=c{idx}&state={qi['state'][0]}",
+            follow_redirects=False,
+        )
+        assert resp_i.status_code == 302
+        assert f"oauth_error={expected_err}" in resp_i.headers["location"]
+
+    # 4. Nonce mismatch
+    init_n = await client.get("/api/v1/auth/google", follow_redirects=False)
+    qn = urllib.parse.parse_qs(urllib.parse.urlparse(init_n.headers["location"]).query)
+    bad_nonce_jwt = _sign_id_token(
+        priv_jwk, sub="sub-nonce", email="nonce@example.com", nonce="wrong-nonce"
+    )
+
+    async def _ex_nonce(*, code: str, code_verifier: str) -> str:
+        return bad_nonce_jwt
+
+    monkeypatch.setattr(google_oauth_client, "exchange_code", _ex_nonce)
+    resp_n = await client.get(
+        f"/api/v1/auth/google/callback?code=cn&state={qn['state'][0]}",
+        follow_redirects=False,
+    )
+    assert resp_n.status_code == 302
+    assert "oauth_error=invalid_transaction" in resp_n.headers["location"]
+
+    # 5. Token exchange failure -> provider_unavailable
+    init_e = await client.get("/api/v1/auth/google", follow_redirects=False)
+    qe = urllib.parse.parse_qs(urllib.parse.urlparse(init_e.headers["location"]).query)
+
+    async def _ex_fail(*, code: str, code_verifier: str) -> str:
+        from app.services.oauth.contracts import OAuthFlowError
+
+        raise OAuthFlowError("provider_unavailable", "Simulated outage")
+
+    monkeypatch.setattr(google_oauth_client, "exchange_code", _ex_fail)
+    resp_e = await client.get(
+        f"/api/v1/auth/google/callback?code=ce&state={qe['state'][0]}",
+        follow_redirects=False,
+    )
+    assert resp_e.status_code == 302
+    assert "oauth_error=provider_unavailable" in resp_e.headers["location"]

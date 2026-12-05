@@ -28,6 +28,7 @@ def test_production_config_fails_fast_on_insecure_settings() -> None:
         "llm_provider": "ollama",
         "cors_origins": ["https://app.example.com"],
         "trusted_hosts": ["app.example.com"],
+        "google_oauth_enabled": False,
     }
     valid = Settings(**base)  # type: ignore[arg-type]
     assert "strong-prod-password" not in repr(valid)
