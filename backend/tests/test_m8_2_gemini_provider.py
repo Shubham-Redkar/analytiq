@@ -46,6 +46,7 @@ from app.orchestration.graph import build_analytical_workflow_graph
 from app.orchestration.tracing import WorkflowTracer
 from app.verification.service import EvidenceVerificationService
 from google.genai import errors
+from httpx import AsyncClient
 
 
 def _make_fake_response(
@@ -147,6 +148,72 @@ def test_gemini_config_and_factory_validation() -> None:
         gemini_api_key="",
     )
     assert isinstance(create_llm_provider(ollama_cfg), OllamaProvider)
+
+    # Ollama selected with a Gemini API key present still selects Ollama
+    ollama_with_key = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="ollama",
+        llm_model="qwen2.5:7b",
+        gemini_api_key="AIzaUnusedByOllama",
+    )
+    assert isinstance(create_llm_provider(ollama_with_key), OllamaProvider)
+
+
+def test_env_var_precedence_overrides_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exported environment variables override Settings defaults."""
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaEnvPrecedenceTestKey")
+    cfg = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert cfg.llm_provider == "gemini"
+    assert cfg.llm_model == "gemini-2.5-flash"
+    assert cfg.gemini_api_key.get_secret_value() == "AIzaEnvPrecedenceTestKey"
+
+
+async def test_status_endpoint_accuracy_and_no_silent_fallback(client: AsyncClient) -> None:
+    """Status endpoint reflects Gemini cloud mode and never falls back to Ollama on error."""
+    from app.api.v1.analysis import get_llm_provider
+    from app.main import app
+
+    async def ok_get(**kwargs: Any) -> Any:
+        return SimpleNamespace(name="gemini-2.5-flash")
+
+    healthy_provider = GeminiProvider(
+        api_key="AIzaSecretKeyNeverExposed",
+        model="gemini-2.5-flash",
+        client=_FakeGeminiClient(handler=lambda **_: None, health_handler=ok_get),
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: healthy_provider
+    try:
+        resp = await client.get("/api/v1/analysis/status")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["analysis_available"] is True
+        assert body["provider"] == "gemini"
+        assert body["model"] == "gemini-2.5-flash"
+        assert body["processing_mode"] == "cloud"
+        assert body["status"] == "ready"
+        assert "AIzaSecretKeyNeverExposed" not in resp.text
+
+        async def auth_fail(**kwargs: Any) -> Any:
+            raise errors.ClientError(401, {"error": {"message": "API key invalid"}})
+
+        unhealthy_provider = GeminiProvider(
+            api_key="AIzaSecretKeyNeverExposed",
+            model="gemini-2.5-flash",
+            client=_FakeGeminiClient(handler=lambda **_: None, health_handler=auth_fail),
+        )
+        app.dependency_overrides[get_llm_provider] = lambda: unhealthy_provider
+        err_resp = await client.get("/api/v1/analysis/status")
+        assert err_resp.status_code == 200
+        err_body = err_resp.json()
+        assert err_body["analysis_available"] is False
+        assert err_body["provider"] == "gemini"
+        assert err_body["processing_mode"] == "cloud"
+        assert err_body["status"] == "auth_error"
+        assert "AIzaSecretKeyNeverExposed" not in err_resp.text
+    finally:
+        app.dependency_overrides.pop(get_llm_provider, None)
 
 
 def test_adapt_schema_for_gemini_strips_unsupported_keywords() -> None:
