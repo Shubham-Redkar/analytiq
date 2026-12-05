@@ -6,6 +6,7 @@ import type { Dataset } from "../../lib/types";
 import type {
   WorkflowAnalysisResponse,
   AnalysisSessionSummary,
+  AnalysisStatusResponse,
   StreamProgressEvent,
   ConversationTurn,
 } from "../../lib/analysis-types";
@@ -22,6 +23,8 @@ import {
   AlertCircle,
   RotateCcw,
   FileText,
+  Cloud,
+  Cpu,
 } from "lucide-react";
 import { cn } from "cn";
 import {
@@ -75,6 +78,7 @@ export function AnalysisWorkspace({
   const activeSessionIdRef = useRef<string | null>(initialSessionId || null);
   const [isCreatingReport, setIsCreatingReport] = useState(false);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
+  const [providerStatus, setProviderStatus] = useState<AnalysisStatusResponse | null>(null);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [currentProgressEvent, setCurrentProgressEvent] = useState<StreamProgressEvent | null>(
     null
@@ -86,6 +90,26 @@ export function AnalysisWorkspace({
   const activeDataset = useMemo(() => {
     return datasets.find((d) => d.id === activeDatasetId);
   }, [datasets, activeDatasetId]);
+
+  useEffect(() => {
+    let active = true;
+    const probe = api.getAnalysisStatus?.();
+    if (!probe) {
+      return;
+    }
+    probe
+      .then((res) => {
+        if (active && res && typeof res.provider === "string") {
+          setProviderStatus(res);
+        }
+      })
+      .catch(() => {
+        // Non-blocking status probe
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const suggestedQuestions = useMemo(() => {
     const submittedQuestions = turns
@@ -616,6 +640,33 @@ export function AnalysisWorkspace({
 
           {activeDataset && (
             <div className="flex items-center gap-4">
+              {providerStatus && (
+                <div
+                  className={cn(
+                    "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium",
+                    providerStatus.analysis_available
+                      ? providerStatus.processing_mode === "cloud"
+                        ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                        : "border-border bg-muted/50 text-muted-foreground"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                  )}
+                  title={
+                    providerStatus.processing_mode === "cloud"
+                      ? `Cloud-assisted planning via ${providerStatus.provider} (${providerStatus.model}). Schema and question context are sent to Google; calculations run locally in DuckDB.`
+                      : `Local AI planning via ${providerStatus.provider} (${providerStatus.model}).`
+                  }
+                >
+                  {providerStatus.processing_mode === "cloud" ? (
+                    <Cloud className="h-3 w-3 shrink-0" />
+                  ) : (
+                    <Cpu className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>
+                    {providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"} ·{" "}
+                    {providerStatus.model}
+                  </span>
+                </div>
+              )}
               <div className="text-[13px] text-muted-foreground flex items-center gap-3">
                 <span>{activeDataset.row_count?.toLocaleString() ?? 0} rows</span>
                 <span>·</span>

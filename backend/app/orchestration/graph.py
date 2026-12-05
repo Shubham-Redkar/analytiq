@@ -27,6 +27,11 @@ from app.analysis.query_executor import (
 from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings
 from app.llm.contracts import LLMProvider
+from app.llm.exceptions import (
+    LLMAuthenticationError,
+    LLMRateLimitError,
+    LLMSafetyBlockedError,
+)
 from app.orchestration.agents.clarification import ClarificationAgent
 from app.orchestration.agents.interpreter import ResultInterpreterAgent
 from app.orchestration.agents.supervisor import SupervisorAgent
@@ -244,18 +249,72 @@ def build_analytical_workflow_graph(
         try:
             curr_plan = state.get("plan")
             if feedback and curr_plan and curr_plan.sql:
-                plan, _meta = await planner.correct_plan(
+                plan, meta = await planner.correct_plan(
                     question=question,
                     context=ctx,
                     failed_sql=curr_plan.sql,
                     error_feedback=feedback,
                 )
             else:
-                plan, _meta = await planner.plan(
+                plan, meta = await planner.plan(
                     question=question,
                     context=ctx,
                     conversation_context=state.get("conversation_context"),
                 )
+        except LLMRateLimitError as e:
+            duration_ms = (time.monotonic() - t0) * 1000
+            logger.warning("Analytical planner rate limited: %s", e)
+            tracer.record(
+                node=WorkflowNodeName.PLANNER,
+                action="generate_plan_error",
+                duration_ms=duration_ms,
+                status="error",
+                details={"error": "rate_limit_exceeded"},
+            )
+            return {
+                "status": OrchestrationStatus.FAILED,
+                "error_message": (
+                    "The AI provider rate limit or quota was reached. "
+                    "Please wait a moment and try again."
+                ),
+                "trace_events": tracer.get_events(),
+            }
+        except LLMAuthenticationError as e:
+            duration_ms = (time.monotonic() - t0) * 1000
+            logger.error("Analytical planner authentication error: %s", e)
+            tracer.record(
+                node=WorkflowNodeName.PLANNER,
+                action="generate_plan_error",
+                duration_ms=duration_ms,
+                status="error",
+                details={"error": "provider_auth_error"},
+            )
+            return {
+                "status": OrchestrationStatus.FAILED,
+                "error_message": (
+                    "The configured AI provider could not be authenticated. "
+                    "Please contact the administrator."
+                ),
+                "trace_events": tracer.get_events(),
+            }
+        except LLMSafetyBlockedError as e:
+            duration_ms = (time.monotonic() - t0) * 1000
+            logger.warning("Analytical planner response blocked by safety policy: %s", e)
+            tracer.record(
+                node=WorkflowNodeName.PLANNER,
+                action="generate_plan_error",
+                duration_ms=duration_ms,
+                status="error",
+                details={"error": "safety_blocked"},
+            )
+            return {
+                "status": OrchestrationStatus.FAILED,
+                "error_message": (
+                    "The AI provider could not process this request under its safety policy. "
+                    "Please rephrase your analytical question."
+                ),
+                "trace_events": tracer.get_events(),
+            }
         except Exception as e:
             duration_ms = (time.monotonic() - t0) * 1000
             logger.exception("Analytical planner failed: %s", e)
@@ -276,12 +335,25 @@ def build_analytical_workflow_graph(
             }
 
         duration_ms = (time.monotonic() - t0) * 1000
+        in_tok = meta.get("input_tokens")
+        out_tok = meta.get("output_tokens")
+        tokens_used = (in_tok if isinstance(in_tok, int) else 0) + (
+            out_tok if isinstance(out_tok, int) else 0
+        )
         tracer.record(
             node=WorkflowNodeName.PLANNER,
             action="generate_plan",
             duration_ms=duration_ms,
             llm_called=True,
-            details={"plan_status": plan.status.value, "has_sql": bool(plan.sql)},
+            tokens_used=tokens_used,
+            details={
+                "plan_status": plan.status.value,
+                "has_sql": bool(plan.sql),
+                "provider": meta.get("provider"),
+                "model": meta.get("model"),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+            },
         )
 
         update: dict[str, Any] = {

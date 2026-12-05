@@ -10,7 +10,7 @@ import logging
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -174,7 +174,7 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     llm_provider: str = Field(
         default="ollama",
-        description="Active LLM provider: 'ollama' or 'mock' (test/dev only).",
+        description="Active LLM provider: 'ollama', 'gemini', or 'mock' (test/dev only).",
     )
     llm_model: str = Field(
         default="qwen2.5:7b",
@@ -183,6 +183,10 @@ class Settings(BaseSettings):
     ollama_base_url: str = Field(
         default="http://127.0.0.1:11434",
         description="Server-controlled base URL for local Ollama runtime.",
+    )
+    gemini_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Server-side Google Gemini API key (required when LLM_PROVIDER=gemini).",
     )
     llm_temperature: float = Field(
         default=0.0,
@@ -287,8 +291,10 @@ class Settings(BaseSettings):
     @classmethod
     def validate_llm_provider(cls, value: str) -> str:
         provider = str(value).strip().lower()
-        if provider not in ("ollama", "mock"):
-            raise ValueError(f"Unsupported LLM provider '{value}'. Must be 'ollama' or 'mock'.")
+        if provider not in ("ollama", "gemini", "mock"):
+            raise ValueError(
+                f"Unsupported LLM provider '{value}'. Must be 'ollama', 'gemini', or 'mock'."
+            )
         return provider
 
     @field_validator("cors_origins", "trusted_hosts", mode="before")
@@ -322,6 +328,14 @@ class Settings(BaseSettings):
                 raise ValueError("CORS_ORIGINS must be explicit (no wildcard '*') in production.")
             if not self.trusted_hosts or any(h.strip() == "*" for h in self.trusted_hosts):
                 raise ValueError("TRUSTED_HOSTS must be explicit (no wildcard '*') in production.")
+        if self.llm_provider == "gemini":
+            if not self.gemini_api_key.get_secret_value().strip():
+                raise ValueError("GEMINI_API_KEY is required when LLM_PROVIDER is 'gemini'.")
+            model_name = self.llm_model.strip()
+            if not model_name or ":" in model_name:
+                raise ValueError(
+                    f"LLM_MODEL '{self.llm_model}' is not a valid Gemini model identifier."
+                )
         if self.google_oauth_enabled:
             if (
                 not self.google_oauth_client_id.strip()

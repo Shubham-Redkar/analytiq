@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from app.api.v1.analysis import close_cached_llm_provider
 from app.api.v1.router import router as v1_router
 from app.core.config import configure_logging, get_settings
 
@@ -35,6 +36,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         settings.debug,
     )
     yield
+    await close_cached_llm_provider()
     logger.info("Shutting down %s", settings.app_name)
 
 

@@ -24,6 +24,7 @@ dependencies = [
     "reportlab>=5.1.2",
     "authlib>=1.9.11",
     "cryptography>=51.0.1",
+    "google-genai>=3.7.0",
 ]
 
 [project.optional-dependencies]

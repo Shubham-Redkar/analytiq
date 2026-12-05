@@ -4,6 +4,7 @@ from typing import Any
 
 from app.core.config import Settings, get_settings
 from app.llm.contracts import LLMProvider
+from app.llm.providers.gemini import GeminiProvider
 from app.llm.providers.mock import MockLLMProvider
 from app.llm.providers.ollama import OllamaProvider
 
@@ -36,6 +37,17 @@ def create_llm_provider(
             request_timeout=overrides.get("request_timeout", cfg.llm_request_timeout_seconds),
             max_retries=overrides.get("max_retries", cfg.llm_max_provider_retries),
             http_client=overrides.get("http_client"),
+        )
+
+    if provider_name == "gemini":
+        api_key = overrides.get("api_key", cfg.gemini_api_key.get_secret_value())
+        return GeminiProvider(
+            api_key=api_key,
+            model=overrides.get("model", cfg.llm_model),
+            connect_timeout=overrides.get("connect_timeout", cfg.llm_connect_timeout_seconds),
+            request_timeout=overrides.get("request_timeout", cfg.llm_request_timeout_seconds),
+            max_retries=overrides.get("max_retries", cfg.llm_max_provider_retries),
+            client=overrides.get("client"),
         )
 
     raise ValueError(f"Unknown or unsupported LLM provider: '{provider_name}'")

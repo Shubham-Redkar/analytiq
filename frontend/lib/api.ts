@@ -258,6 +258,10 @@ export const api = {
   },
 
   // Analysis Sessions & Workflow APIs (M6)
+  async getAnalysisStatus(): Promise<import("./analysis-types").AnalysisStatusResponse> {
+    return request<import("./analysis-types").AnalysisStatusResponse>("/api/v1/analysis/status");
+  },
+
   async listAnalysisSessions(
     datasetId?: string,
     page = 1,

@@ -209,3 +209,13 @@ export interface ConversationTurn {
   errorMessage?: string | null;
   startedAt?: number | null;
 }
+
+export interface AnalysisStatusResponse {
+  analysis_available: boolean;
+  provider: string;
+  model: string;
+  processing_mode: "local" | "cloud" | string;
+  status: string;
+  error?: string | null;
+  timestamp: string;
+}

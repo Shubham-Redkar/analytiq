@@ -35,6 +35,7 @@ class AnalysisStatusResponse(BaseModel):
     analysis_available: bool
     provider: str
     model: str
+    processing_mode: str = "local"
     status: str
     error: str | None = None
     timestamp: datetime

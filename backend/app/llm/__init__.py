@@ -9,21 +9,27 @@ from app.llm.contracts import (
     MessageRole,
 )
 from app.llm.exceptions import (
+    LLMAuthenticationError,
     LLMContextLimitExceededError,
     LLMError,
     LLMInvalidResponseError,
     LLMModelUnavailableError,
     LLMProviderOverloadError,
     LLMProviderUnavailableError,
+    LLMRateLimitError,
+    LLMSafetyBlockedError,
     LLMStructuredOutputError,
     LLMTimeoutError,
 )
 from app.llm.factory import create_llm_provider
+from app.llm.providers.gemini import GeminiProvider
 from app.llm.providers.mock import MockLLMProvider
 from app.llm.providers.ollama import OllamaProvider
 
 __all__ = [
     "ChatMessage",
+    "GeminiProvider",
+    "LLMAuthenticationError",
     "LLMContextLimitExceededError",
     "LLMError",
     "LLMHealthStatus",
@@ -32,8 +38,10 @@ __all__ = [
     "LLMProvider",
     "LLMProviderOverloadError",
     "LLMProviderUnavailableError",
+    "LLMRateLimitError",
     "LLMRequest",
     "LLMResponse",
+    "LLMSafetyBlockedError",
     "LLMStructuredOutputError",
     "LLMTimeoutError",
     "MessageRole",
