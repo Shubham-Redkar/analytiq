@@ -92,7 +92,7 @@ AnalytIQ **never** transmits full uploaded files, raw unpruned datasets, passwor
 
 ---
 
-## 7. Comparative Evaluation & Testing
+## 7. Comparative Evaluation & Cost Considerations
 
 - **Offline automated tests (mocked SDK, no network or key required):**
   ```bash
@@ -103,6 +103,10 @@ AnalytIQ **never** transmits full uploaded files, raw unpruned datasets, passwor
   cd backend && uv run --locked python scripts/compare_providers.py --stage stage3 --gemini-delay 7.5
   ```
   Results are saved as sanitized JSON under `backend/scripts/results/`.
+- **Operational cost distinctions:**
+  - **Ollama:** Incurs no external model API fees, while consuming local CPU/GPU compute, memory, electricity, and hosting resources.
+  - **Gemini:** Incurs no API charges for verified eligible Free Tier usage, subject to per-project RPM/TPM/RPD quotas, provider terms, and potential future pricing changes.
+- **Benchmark metric definitions:** Direct interpreter claim verification (`30/30` for Ollama `qwen2.5:7b` vs `25/30` for Gemini `gemini-3.5-flash-lite` on the 40-case synthetic suite) is measured separately from final verified analytical task accuracy (`40/40` for both providers after deterministic fallback).
 
 ---
 

@@ -264,27 +264,40 @@ async def evaluate_provider(
     def _rate(items: list[dict[str, Any]], key: str = "strict_pass") -> float:
         return round((sum(1 for i in items if i[key]) / len(items)) * 100.0, 2) if items else 0.0
 
+    direct_ver_count = sum(1 for r in answerable if r["verification_status"] == "verified")
+    final_ver_count = sum(1 for r in answerable if r["strict_pass"])
+    provider_failures = sum(
+        1 for r in records if r["classification"] in ("provider_failure", "quota_limited")
+    )
+    total_calls = sum(r["logical_calls"] for r in records)
+
     summary = {
         "provider": provider_name,
         "model": model_name,
         "evaluated_cases": total,
+        "answerable_cases": len(answerable),
+        "clarification_cases": len(clarif),
+        "unsupported_and_adversarial_cases": len(unsup),
         "quota_stopped": quota_stopped,
         "strict_accuracy_pct": _rate(records, "strict_pass"),
         "safe_equivalent_accuracy_pct": _rate(records, "safe_equivalent_pass"),
         "answerable_accuracy_pct": _rate(answerable, "strict_pass"),
         "clarification_accuracy_pct": _rate(clarif, "strict_pass"),
         "unsupported_accuracy_pct": _rate(unsup, "strict_pass"),
+        "direct_interpreter_verification_count": direct_ver_count,
+        "direct_interpreter_verification_pct": (
+            round((direct_ver_count / len(answerable)) * 100.0, 2) if answerable else 0.0
+        ),
+        "final_verified_answer_count": final_ver_count,
+        "final_verified_answer_pct": (
+            round((final_ver_count / len(answerable)) * 100.0, 2) if answerable else 0.0
+        ),
         "evidence_verification_success_pct": (
-            round(
-                (
-                    sum(1 for r in verified_rows if r["verification_status"] == "verified")
-                    / len(verified_rows)
-                )
-                * 100.0,
-                2,
-            )
-            if verified_rows
-            else 0.0
+            round((direct_ver_count / len(verified_rows)) * 100.0, 2) if verified_rows else 0.0
+        ),
+        "provider_error_count": provider_failures,
+        "provider_error_rate_pct": (
+            round((provider_failures / total_calls) * 100.0, 2) if total_calls else 0.0
         ),
         "mean_latency_ms": round(sum(latencies_ms) / total, 1) if total else 0.0,
         "median_latency_ms": round(_nearest_rank_percentile(sorted_lat, 50.0), 1),
@@ -292,7 +305,7 @@ async def evaluate_provider(
         "min_latency_ms": round(min(sorted_lat), 1) if sorted_lat else 0.0,
         "max_latency_ms": round(max(sorted_lat), 1) if sorted_lat else 0.0,
         "percentile_method": "nearest_rank",
-        "logical_provider_calls": sum(r["logical_calls"] for r in records),
+        "logical_provider_calls": total_calls,
         "actual_api_attempts": sum(r["actual_attempts"] for r in records),
         "correction_attempts": sum(r["correction_attempts"] for r in records),
         "retry_attempts": sum(r["retries"] for r in records),

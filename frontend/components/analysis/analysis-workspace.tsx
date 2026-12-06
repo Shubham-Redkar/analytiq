@@ -643,7 +643,7 @@ export function AnalysisWorkspace({
               {providerStatus && (
                 <div
                   className={cn(
-                    "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium",
+                    "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0",
                     providerStatus.analysis_available
                       ? providerStatus.processing_mode === "cloud"
                         ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
