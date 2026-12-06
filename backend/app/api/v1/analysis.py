@@ -46,6 +46,14 @@ def get_llm_provider(
     return _cached_llm_provider
 
 
+async def close_cached_llm_provider() -> None:
+    """Release cached LLM provider resources on application shutdown."""
+    global _cached_llm_provider
+    if _cached_llm_provider is not None:
+        await _cached_llm_provider.close()
+        _cached_llm_provider = None
+
+
 def get_analysis_service(
     llm_provider: LLMProvider = Depends(get_llm_provider),  # noqa: B008
     settings: Settings = Depends(get_settings),  # noqa: B008
@@ -77,6 +85,7 @@ async def check_analysis_status(
         analysis_available=health.available,
         provider=health.provider,
         model=health.model,
+        processing_mode="cloud" if health.provider == "gemini" else "local",
         status=health.status,
         error=health.error,
         timestamp=health.timestamp,

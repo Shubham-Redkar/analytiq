@@ -25,6 +25,7 @@ from app.reports.contracts import (
     VerifiedFindingBlock,
 )
 from app.reports.formatter import MetricSemanticKind, format_semantic_value, infer_metric_kind
+from app.verification.response_builder import summarize_verified_results
 
 
 def _is_internal_diagnostic(text: str) -> bool:
@@ -147,97 +148,7 @@ def _summarize_analytical_run(
     rows: list[list[Any]],
 ) -> str:
     """Produce a concise, deterministic, human-readable analytical finding from verified rows."""
-    if not rows or not columns:
-        return "No matching records were found for the specified criteria."
-
-    col_names = [str(c.get("name", f"col_{i}")) for i, c in enumerate(columns)]
-    col_types = [str(c.get("type", "")) for c in columns]
-
-    # 1. Scalar 1x1
-    if len(rows) == 1 and len(columns) == 1:
-        kind = infer_metric_kind(col_names[0], col_types[0], [rows[0][0]])
-        formatted = format_semantic_value(rows[0][0], kind, max_decimals=4)
-        c_norm = col_names[0].lower().replace("_", "").replace(" ", "").replace("()", "")
-        if c_norm in ("count*", "countstar", "count", "totalrecords"):
-            return f"The dataset contains {formatted} records."
-        return f"{_humanize_col(col_names[0]).capitalize()}: {formatted}."
-
-    # 2. Correlation 1x2
-    if len(rows) == 1 and len(columns) == 2 and any("corr" in c.lower() for c in col_names):
-        corr_idx = 0 if "corr" in col_names[0].lower() else 1
-        pair_idx = 1 - corr_idx
-        raw_corr = rows[0][corr_idx]
-        pairs = rows[0][pair_idx] or 0
-        if raw_corr is None:
-            return f"Correlation is undefined across {pairs} valid paired observations."
-        corr_f = float(raw_corr)
-        sign = "positive" if corr_f > 0 else "negative" if corr_f < 0 else "no"
-        strength = "strong" if abs(corr_f) > 0.7 else "moderate" if abs(corr_f) > 0.3 else "weak"
-        return (
-            f"Pearson correlation is {corr_f:.4f} ({strength} {sign} linear relationship across "
-            f"{pairs} valid observations; correlation does not imply causation)."
-        )
-
-    # 3. Normalized missing-value overview
-    if col_names == ["column_name", "missing_count", "missing_percentage"]:
-        affected = [r for r in rows if int(r[1] or 0) > 0]
-        if not affected:
-            return "No columns contain missing values."
-        total_missing = sum(int(r[1] or 0) for r in affected)
-        top_col = str(affected[0][0])
-        top_pct = float(affected[0][2] or 0.0)
-        col_word = "column contains" if len(affected) == 1 else "columns contain"
-        return (
-            f"{len(affected)} {col_word} missing values, with {total_missing:,} missing cells "
-            f"in total and {top_col} having the highest missing-value percentage at {top_pct:.2f}%."
-        )
-
-    # 4. 2-column grouped / ranked result
-    if len(columns) == 2 and len(rows) >= 2:
-        dim_name = col_names[0]
-        metric_name = col_names[1]
-        metric_vals = [r[1] for r in rows if len(r) > 1]
-        kind = infer_metric_kind(metric_name, col_types[1], metric_vals)
-        sorted_rows = sorted(
-            rows,
-            key=lambda r: float(r[1]) if isinstance(r[1], (int, float)) else 0.0,
-            reverse=True,
-        )
-        top_dim = _format_dimension_val(dim_name, sorted_rows[0][0])
-        top_val = format_semantic_value(sorted_rows[0][1], kind, max_decimals=2)
-        if len(sorted_rows) == 2:
-            sec_dim = _format_dimension_val(dim_name, sorted_rows[1][0])
-            sec_val = format_semantic_value(sorted_rows[1][1], kind, max_decimals=2)
-            if top_val == sec_val:
-                return _capitalize_sentence(
-                    f"{top_dim} and {sec_dim} have approximately the same "
-                    f"{_humanize_col(metric_name).lower()} at {top_val}."
-                )
-            return _capitalize_sentence(
-                f"{top_dim} has the higher {_humanize_col(metric_name).lower()} at {top_val}, "
-                f"compared to {sec_dim} at {sec_val}."
-            )
-        if len(sorted_rows) <= 5:
-            rest = ", ".join(
-                f"{_format_dimension_val(dim_name, r[0])} ({format_semantic_value(r[1], kind, 2)})"
-                for r in sorted_rows[1:]
-            )
-            return _capitalize_sentence(
-                f"{top_dim} leads {_humanize_col(metric_name).lower()} at {top_val}, "
-                f"followed by {rest}."
-            )
-        rest = ", ".join(
-            f"{_format_dimension_val(dim_name, r[0])} ({format_semantic_value(r[1], kind, 2)})"
-            for r in sorted_rows[1:4]
-        )
-        return _capitalize_sentence(
-            f"{top_dim} leads {_humanize_col(metric_name).lower()} at {top_val}, "
-            f"followed by {rest}, among {len(sorted_rows)} returned records "
-            "(full ranking shown in the table)."
-        )
-
-    row_word = "record" if len(rows) == 1 else "records"
-    return f"Query returned {len(rows)} {row_word} across {len(columns)} columns."
+    return summarize_verified_results(columns=columns, rows=rows, question=run.question)
 
 
 class ReportBuilder:

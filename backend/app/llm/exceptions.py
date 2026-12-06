@@ -36,3 +36,15 @@ class LLMContextLimitExceededError(LLMError):
 
 class LLMProviderOverloadError(LLMError):
     """The provider is overloaded or resource-constrained."""
+
+
+class LLMAuthenticationError(LLMError):
+    """Provider authentication failed due to missing or invalid credentials."""
+
+
+class LLMRateLimitError(LLMError):
+    """The provider rate limit or quota has been exceeded."""
+
+
+class LLMSafetyBlockedError(LLMError):
+    """The provider blocked or filtered the response due to safety policy."""

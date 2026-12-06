@@ -127,6 +127,7 @@ class EvidenceVerificationService:
             summary=summary,
             columns=columns,
             rows=rows,
+            question=question,
         )
 
         return summary
