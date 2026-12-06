@@ -22,7 +22,7 @@ dependencies = [
     "httpx>=0.28.0",
     "langgraph>=1.2.24",
     "reportlab>=5.1.2",
-    "authlib>=1.9.11",
+    "joserfc>=1.8.0",
     "cryptography>=51.0.1",
     "google-genai>=3.7.0",
 ]
