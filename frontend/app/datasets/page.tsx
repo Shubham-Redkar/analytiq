@@ -100,10 +100,10 @@ export default function DatasetsListPage() {
   }
 
   return (
-    <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+    <main className="mx-auto w-full min-w-0 max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border-b border-border/80 pb-6">
-        <div>
+        <div className="min-w-0">
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">
             Datasets
           </h1>
@@ -111,7 +111,7 @@ export default function DatasetsListPage() {
             Manage your ingested CSV and Excel datasets.
           </p>
         </div>
-        <Link href="/datasets/upload">
+        <Link href="/datasets/upload" className="shrink-0">
           <Button className="cursor-pointer font-semibold shadow-xs">
             <Plus className="mr-1.5 h-4 w-4" />
             Upload Dataset

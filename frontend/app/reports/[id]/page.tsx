@@ -445,9 +445,9 @@ function ReportDetailContent({ reportId }: { reportId: string }) {
                   key={ev.id || i}
                   className="rounded-xl border border-border bg-card p-4 text-xs space-y-2"
                 >
-                  <div className="flex items-center justify-between text-muted-foreground">
-                    <span className="font-mono">Request: {ev.request_id}</span>
-                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+                    <span className="font-mono break-all">Request: {ev.request_id}</span>
+                    <span className="inline-flex shrink-0 items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold">
                       <CheckCircle2 className="h-3.5 w-3.5" />
                       {ev.verification_status || "verified"}
                     </span>
@@ -458,7 +458,7 @@ function ReportDetailContent({ reportId }: { reportId: string }) {
                     </div>
                   )}
                   {ev.result_fingerprint && (
-                    <div className="text-[11px] font-mono text-muted-foreground">
+                    <div className="text-[11px] font-mono text-muted-foreground break-all">
                       Result Fingerprint: {ev.result_fingerprint}
                     </div>
                   )}

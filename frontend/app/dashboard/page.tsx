@@ -108,19 +108,19 @@ export default function DashboardPage() {
   const welcomeHeading = displayName ? `Welcome back, ${displayName}` : "Welcome back";
 
   return (
-    <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+    <main className="mx-auto w-full min-w-0 max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
       {/* Welcome Section */}
       <section className="border-b border-border/80 pb-6">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-          <div>
-            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">
+          <div className="min-w-0">
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground break-words">
               {welcomeHeading}
             </h1>
             <p className="mt-1.5 text-sm sm:text-base text-muted-foreground">
               Your analytics workspace at a glance.
             </p>
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
             <Link href="/analysis">
               <Button variant="outline" className="cursor-pointer font-medium shadow-2xs">
                 <LineChart className="mr-1.5 h-4 w-4" />
@@ -142,16 +142,16 @@ export default function DashboardPage() {
         <h2 className="text-lg sm:text-xl font-semibold tracking-tight text-foreground mb-4">
           Workspace Overview
         </h2>
-        <div className="grid grid-cols-1 gap-6 sm:grid-cols-3">
+        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
           {/* Datasets Card */}
-          <div className="rounded-2xl border border-border bg-card p-6 shadow-xs flex flex-col justify-between">
+          <div className="min-w-0 rounded-2xl border border-border bg-card p-6 shadow-xs flex flex-col justify-between">
             <div>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
                     <Database className="h-5 w-5 text-foreground/80" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h3 className="text-base font-semibold text-card-foreground">Datasets</h3>
                     <p className="text-xs sm:text-sm text-muted-foreground">
                       Data ingestion & exploration
@@ -159,7 +159,7 @@ export default function DashboardPage() {
                   </div>
                 </div>
                 {datasetCount !== null && (
-                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary/10 text-primary">
+                  <span className="inline-flex shrink-0 whitespace-nowrap items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary/10 text-primary">
                     {datasetCount} {datasetCount === 1 ? "dataset" : "datasets"}
                   </span>
                 )}
@@ -206,14 +206,14 @@ export default function DashboardPage() {
           </div>
 
           {/* Analyses Card */}
-          <div className="rounded-2xl border border-border bg-card p-6 shadow-xs flex flex-col justify-between">
+          <div className="min-w-0 rounded-2xl border border-border bg-card p-6 shadow-xs flex flex-col justify-between">
             <div>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
                     <LineChart className="h-5 w-5 text-foreground/80" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h3 className="text-base font-semibold text-card-foreground">Analyses</h3>
                     <p className="text-xs sm:text-sm text-muted-foreground">
                       Interactive analytical sessions
@@ -221,7 +221,7 @@ export default function DashboardPage() {
                   </div>
                 </div>
                 {recentSessions.length > 0 && (
-                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
+                  <span className="inline-flex shrink-0 whitespace-nowrap items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">
                     {recentSessions.length} {recentSessions.length === 1 ? "session" : "sessions"}
                   </span>
                 )}
@@ -247,14 +247,14 @@ export default function DashboardPage() {
           </div>
 
           {/* Reports Card */}
-          <div className="rounded-2xl border border-border bg-card p-6 shadow-xs flex flex-col justify-between">
+          <div className="min-w-0 rounded-2xl border border-border bg-card p-6 shadow-xs flex flex-col justify-between">
             <div>
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-muted text-muted-foreground">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-muted text-muted-foreground">
                     <FileText className="h-5 w-5 text-foreground/80" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <h3 className="text-base font-semibold text-card-foreground">Reports</h3>
                     <p className="text-xs sm:text-sm text-muted-foreground">
                       Published evidence summaries
@@ -262,7 +262,7 @@ export default function DashboardPage() {
                   </div>
                 </div>
                 {reportsCount !== null && (
-                  <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary/10 text-primary">
+                  <span className="inline-flex shrink-0 whitespace-nowrap items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-primary/10 text-primary">
                     {reportsCount} {reportsCount === 1 ? "report" : "reports"}
                   </span>
                 )}

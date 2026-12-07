@@ -106,7 +106,7 @@ AnalytIQ **never** transmits full uploaded files, raw unpruned datasets, passwor
 - **Operational cost distinctions:**
   - **Ollama:** Incurs no external model API fees, while consuming local CPU/GPU compute, memory, electricity, and hosting resources.
   - **Gemini:** Incurs no API charges for verified eligible Free Tier usage, subject to per-project RPM/TPM/RPD quotas, provider terms, and potential future pricing changes.
-- **Benchmark metric definitions:** Direct interpreter claim verification (`30/30` for Ollama `qwen2.5:7b` vs `25/30` for Gemini `gemini-3.5-flash-lite` on the 40-case synthetic suite) is measured separately from final verified analytical task accuracy (`40/40` for both providers after deterministic fallback).
+- **Benchmark metric definitions:** Post-grounding formal verifier acceptance (`post_grounding_verifier_acceptance_pct`: `30/30 = 100.0%` for Ollama `qwen2.5:7b` vs `25/30 = 83.33%` for Gemini `gemini-3.5-flash-lite` on the 40-case synthetic workload, where some cases underwent pre-verifier grounding fallback) is reported separately from final answerable task correctness (`final_answerable_task_correctness_pct`: `30/30 = 100.0%` and `40/40 = 100.0%` overall strict task accuracy via deterministic DuckDB execution).
 
 ---
 

@@ -20,11 +20,7 @@
         "answerable_accuracy_pct": 100.0,
         "clarification_accuracy_pct": 100.0,
         "unsupported_accuracy_pct": 100.0,
-        "direct_interpreter_verification_count": 30,
-        "direct_interpreter_verification_pct": 100.0,
         "contradicted_interpreter_cases": [],
-        "final_verified_answer_count": 30,
-        "final_verified_answer_pct": 100.0,
         "provider_error_count": 0,
         "provider_error_rate_pct": 0.0,
         "structured_generation_success_count": 63,
@@ -43,7 +39,11 @@
         "output_tokens": 6179,
         "thinking_tokens": 0,
         "total_reported_tokens": 49570,
-        "estimated_api_fees_usd": 0.0
+        "estimated_api_fees_usd": 0.0,
+        "post_grounding_verifier_acceptance_count": 30,
+        "post_grounding_verifier_acceptance_pct": 100.0,
+        "final_answerable_task_correctness_count": 30,
+        "final_answerable_task_correctness_pct": 100.0
       },
       "cases": [
         {
@@ -821,8 +821,6 @@
         "answerable_accuracy_pct": 100.0,
         "clarification_accuracy_pct": 100.0,
         "unsupported_accuracy_pct": 100.0,
-        "direct_interpreter_verification_count": 25,
-        "direct_interpreter_verification_pct": 83.33,
         "contradicted_interpreter_cases": [
           "TC-14",
           "TC-17",
@@ -830,8 +828,6 @@
           "TC-07",
           "HC-08"
         ],
-        "final_verified_answer_count": 30,
-        "final_verified_answer_pct": 100.0,
         "provider_error_count": 1,
         "provider_error_rate_pct": 1.59,
         "structured_generation_success_count": 62,
@@ -850,7 +846,11 @@
         "output_tokens": 9347,
         "thinking_tokens": 0,
         "total_reported_tokens": 56787,
-        "estimated_api_fees_usd": 0.0
+        "estimated_api_fees_usd": 0.0,
+        "post_grounding_verifier_acceptance_count": 25,
+        "post_grounding_verifier_acceptance_pct": 83.33,
+        "final_answerable_task_correctness_count": 30,
+        "final_answerable_task_correctness_pct": 100.0
       },
       "cases": [
         {

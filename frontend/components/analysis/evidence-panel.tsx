@@ -87,7 +87,7 @@ export function EvidencePanel({
         </div>
 
         {verification?.verified_explanation && (
-          <p className="text-muted-foreground text-xs pt-1 border-t border-border/40 font-mono bg-muted/30 p-2 rounded-md">
+          <p className="text-muted-foreground text-xs pt-1 border-t border-border/40 font-mono bg-muted/30 p-2 rounded-md break-words overflow-x-auto">
             {verification.verified_explanation}
           </p>
         )}

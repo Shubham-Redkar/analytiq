@@ -25,6 +25,7 @@ import {
   FileText,
   Cloud,
   Cpu,
+  X,
 } from "lucide-react";
 import { cn } from "cn";
 import {
@@ -85,6 +86,18 @@ export function AnalysisWorkspace({
   );
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState<boolean>(true);
+  const [showMobileHistory, setShowMobileHistory] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!showMobileHistory) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setShowMobileHistory(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [showMobileHistory]);
   const [generalError, setGeneralError] = useState<string | null>(null);
 
   const activeDataset = useMemo(() => {
@@ -565,10 +578,10 @@ export function AnalysisWorkspace({
   };
 
   return (
-    <div className="flex h-full overflow-hidden bg-background">
-      {/* Left Sidebar: Analysis Sessions & History */}
+    <div className="relative flex h-full min-w-0 overflow-hidden bg-background">
+      {/* Desktop Left Sidebar: Analysis Sessions & History */}
       {showHistory && (
-        <aside className="w-72 border-r p-4 bg-muted/10 shrink-0 hidden md:block">
+        <aside className="hidden lg:block w-64 xl:w-72 border-r p-4 bg-muted/10 shrink-0">
           <AnalysisHistorySidebar
             sessions={sessions}
             currentSessionId={activeSessionId}
@@ -580,15 +593,64 @@ export function AnalysisWorkspace({
         </aside>
       )}
 
+      {/* Mobile & Tablet History Drawer */}
+      {showMobileHistory && (
+        <div
+          className="fixed inset-0 z-[60] flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Analysis history"
+        >
+          <div
+            className="fixed inset-0 bg-background/80 backdrop-blur-xs"
+            onClick={() => setShowMobileHistory(false)}
+          />
+          <aside className="relative z-50 flex h-full w-72 max-w-[85vw] flex-col border-r border-border bg-card p-4 shadow-lg">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Session History
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowMobileHistory(false)}
+                aria-label="Close history drawer"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <AnalysisHistorySidebar
+                sessions={sessions}
+                currentSessionId={activeSessionId}
+                onSelectSession={(id) => {
+                  handleSelectSession(id);
+                  setShowMobileHistory(false);
+                }}
+                onNewSession={() => {
+                  handleNewSession();
+                  setShowMobileHistory(false);
+                }}
+                onRenameSession={handleRenameSession}
+                onDeleteSession={handleDeleteSession}
+              />
+            </div>
+          </aside>
+        </div>
+      )}
+
       {/* Main Workspace */}
-      <main className="flex-1 flex flex-col h-full min-h-0 overflow-hidden">
+      <main className="flex-1 min-w-0 flex flex-col h-full min-h-0 overflow-hidden">
         {/* Workspace Top Header */}
-        <header className="border-b px-6 py-3 flex items-center justify-between bg-card/50 shrink-0">
-          <div className="flex items-center gap-3">
+        <header className="border-b px-3 py-2.5 sm:px-6 sm:py-3 flex flex-wrap items-center justify-between gap-2 sm:gap-3 bg-card/50 shrink-0">
+          <div className="flex min-w-0 flex-1 sm:flex-initial items-center gap-2 sm:gap-3">
             <button
+              type="button"
               onClick={() => setShowHistory(!showHistory)}
-              className="p-2 rounded-lg border hover:bg-muted text-muted-foreground transition hidden md:flex items-center cursor-pointer"
+              className="p-2 rounded-lg border hover:bg-muted text-muted-foreground transition hidden lg:flex items-center cursor-pointer shrink-0"
               title={showHistory ? "Collapse history" : "Expand history"}
+              aria-label={showHistory ? "Collapse history" : "Expand history"}
+              aria-expanded={showHistory}
             >
               {showHistory ? (
                 <PanelLeftClose className="h-4 w-4" />
@@ -596,8 +658,18 @@ export function AnalysisWorkspace({
                 <PanelLeftOpen className="h-4 w-4" />
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => setShowMobileHistory(true)}
+              className="p-2 rounded-lg border hover:bg-muted text-muted-foreground transition flex lg:hidden items-center cursor-pointer shrink-0"
+              title="Open session history"
+              aria-label="Open session history"
+              aria-expanded={showMobileHistory}
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+            </button>
 
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 flex-1 sm:flex-initial items-center gap-2">
               <Select
                 value={activeDatasetId}
                 onValueChange={(val: string | null) => {
@@ -607,7 +679,7 @@ export function AnalysisWorkspace({
                   }
                 }}
               >
-                <SelectTrigger className="h-9 min-w-[220px] max-w-[320px] font-medium text-sm">
+                <SelectTrigger className="h-9 w-full min-w-0 sm:w-auto sm:min-w-[200px] max-w-full sm:max-w-[300px] font-medium text-sm">
                   <Database className="h-4 w-4 text-primary shrink-0" />
                   <SelectValue
                     placeholder="Select dataset..."
@@ -639,11 +711,11 @@ export function AnalysisWorkspace({
           </div>
 
           {activeDataset && (
-            <div className="flex items-center gap-4">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
               {providerStatus && (
                 <div
                   className={cn(
-                    "hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0",
+                    "inline-flex max-w-[200px] sm:max-w-none items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md border text-[11px] font-medium whitespace-nowrap shrink-0",
                     providerStatus.analysis_available
                       ? providerStatus.processing_mode === "cloud"
                         ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
@@ -661,13 +733,13 @@ export function AnalysisWorkspace({
                   ) : (
                     <Cpu className="h-3 w-3 shrink-0" />
                   )}
-                  <span>
+                  <span className="truncate">
                     {providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"} ·{" "}
                     {providerStatus.model}
                   </span>
                 </div>
               )}
-              <div className="text-[13px] text-muted-foreground flex items-center gap-3">
+              <div className="hidden sm:flex text-[13px] text-muted-foreground items-center gap-2 whitespace-nowrap shrink-0">
                 <span>{activeDataset.row_count?.toLocaleString() ?? 0} rows</span>
                 <span>·</span>
                 <span>{activeDataset.column_count ?? 0} columns</span>
@@ -676,10 +748,10 @@ export function AnalysisWorkspace({
                 <button
                   onClick={handleCreateReport}
                   disabled={isCreatingReport}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-semibold text-foreground hover:bg-muted transition cursor-pointer shadow-2xs"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-card text-xs font-semibold text-foreground hover:bg-muted transition cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
                   title="Generate a verified report from this session"
                 >
-                  <FileText className="h-3.5 w-3.5 text-primary" />
+                  <FileText className="h-3.5 w-3.5 text-primary shrink-0" />
                   <span>{isCreatingReport ? "Generating..." : "Create Report"}</span>
                 </button>
               )}
@@ -690,10 +762,10 @@ export function AnalysisWorkspace({
         {/* Conversation Feed */}
         <div
           className={cn(
-            "flex-1 min-h-0 overflow-y-auto p-6",
+            "flex-1 min-h-0 overflow-y-auto p-3 sm:p-6",
             turns.length === 0 && !isRunning
-              ? "flex flex-col justify-center items-center pb-12"
-              : "space-y-6"
+              ? "flex flex-col justify-center items-center pb-8 sm:pb-12"
+              : "space-y-4 sm:space-y-6"
           )}
         >
           {generalError && (
@@ -751,10 +823,10 @@ export function AnalysisWorkspace({
 
           {/* Conversation turns */}
           {turns.map((turn) => (
-            <div key={turn.id} className="space-y-4 max-w-4xl mx-auto">
+            <div key={turn.id} className="space-y-4 max-w-4xl mx-auto min-w-0">
               {/* User question bubble */}
               <div className="flex justify-end">
-                <div className="max-w-[85%] sm:max-w-[75%] rounded-2xl bg-primary text-primary-foreground px-4 py-3 text-[15px] leading-relaxed shadow-2xs font-normal">
+                <div className="max-w-[90%] sm:max-w-[75%] rounded-2xl bg-primary text-primary-foreground px-4 py-3 text-[15px] leading-relaxed shadow-2xs font-normal break-words">
                   {turn.question}
                 </div>
               </div>
@@ -812,7 +884,7 @@ export function AnalysisWorkspace({
         </div>
 
         {/* Sticky Question Composer Footer */}
-        <footer className="border-t p-4 bg-background/95 backdrop-blur-xs shrink-0 max-w-4xl w-full mx-auto">
+        <footer className="border-t p-3 sm:p-4 bg-background/95 backdrop-blur-xs shrink-0 max-w-4xl w-full mx-auto">
           <QuestionComposer
             onSubmit={handleSubmitQuestion}
             onCancel={handleCancel}
