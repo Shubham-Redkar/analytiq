@@ -209,6 +209,15 @@ export function EvidencePanel({
             <span>Returned Rows:</span>
             <span className="font-mono text-foreground">{evidence.returned_row_count}</span>
           </div>
+          {(evidence.provenance || evidence.provider) && (
+            <div className="flex justify-between gap-2">
+              <span>AI Provider:</span>
+              <span className="font-mono text-foreground text-right">
+                {evidence.provenance?.planning_provider || evidence.provider}
+                {evidence.provenance?.failover_occurred ? " (failover)" : ""}
+              </span>
+            </div>
+          )}
         </div>
       )}
 

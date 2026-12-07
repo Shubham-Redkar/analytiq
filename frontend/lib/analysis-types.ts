@@ -10,6 +10,20 @@ export interface AnalyticalResultColumn {
   nullable?: boolean;
 }
 
+export interface ProviderProvenance {
+  configured_primary_provider: string;
+  configured_primary_model: string;
+  planning_provider?: string | null;
+  planning_model?: string | null;
+  interpretation_provider?: string | null;
+  interpretation_model?: string | null;
+  interpretation_deterministic?: boolean;
+  failover_occurred: boolean;
+  fallback_reason?: string | null;
+  actual_attempts: number;
+  logical_calls: number;
+}
+
 export interface ExecutionEvidence {
   request_id: string;
   dataset_id: string;
@@ -22,6 +36,9 @@ export interface ExecutionEvidence {
   column_names: string[];
   row_count_accurate: boolean;
   truncated: boolean;
+  provider?: string;
+  model?: string;
+  provenance?: ProviderProvenance | null;
 }
 
 export interface EvidenceReference {
@@ -121,6 +138,7 @@ export interface WorkflowAnalysisResponse {
   total_llm_calls: number;
   correction_attempts: number;
   total_duration_ms: number;
+  provenance?: ProviderProvenance | null;
 }
 
 export interface AnalysisSessionSummary {
@@ -184,6 +202,7 @@ export interface StreamProgressEvent {
     | "accepted"
     | "stage_started"
     | "stage_completed"
+    | "provider_failover"
     | "result"
     | "error"
     | "cancelled"
@@ -210,6 +229,15 @@ export interface ConversationTurn {
   startedAt?: number | null;
 }
 
+export interface ProviderEndpointStatus {
+  provider: string;
+  model: string;
+  available: boolean;
+  status: string;
+  circuit_state: string;
+  generation_status?: string;
+}
+
 export interface AnalysisStatusResponse {
   analysis_available: boolean;
   provider: string;
@@ -218,4 +246,8 @@ export interface AnalysisStatusResponse {
   status: string;
   error?: string | null;
   timestamp: string;
+  routing_mode?: "single" | "automatic" | string;
+  availability?: string | null;
+  primary?: ProviderEndpointStatus | null;
+  fallback?: ProviderEndpointStatus | null;
 }

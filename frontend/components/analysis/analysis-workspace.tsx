@@ -723,15 +723,17 @@ export function AnalysisWorkspace({
                       : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                   )}
                   title={
-                    providerStatus.processing_mode === "cloud"
-                      ? `Cloud-assisted planning via ${providerStatus.provider} (${providerStatus.model}). Schema and question context are sent to ${
-                          providerStatus.provider === "groq"
-                            ? "Groq"
-                            : providerStatus.provider === "gemini"
-                              ? "Google"
-                              : "an external cloud provider"
-                        }; calculations run locally in DuckDB.`
-                      : `Local AI planning via ${providerStatus.provider} (${providerStatus.model}).`
+                    providerStatus.routing_mode === "automatic"
+                      ? "AnalytIQ uses Google Gemini as its primary AI provider and may automatically use Groq when the primary provider is temporarily unavailable. Schema and question context are sent to the active cloud provider; calculations run locally in DuckDB."
+                      : providerStatus.processing_mode === "cloud"
+                        ? `Cloud-assisted planning via ${providerStatus.provider} (${providerStatus.model}). Schema and question context are sent to ${
+                            providerStatus.provider === "groq"
+                              ? "Groq"
+                              : providerStatus.provider === "gemini"
+                                ? "Google"
+                                : "an external cloud provider"
+                          }; calculations run locally in DuckDB.`
+                        : `Local AI planning via ${providerStatus.provider} (${providerStatus.model}).`
                   }
                 >
                   {providerStatus.processing_mode === "cloud" ? (
@@ -740,8 +742,19 @@ export function AnalysisWorkspace({
                     <Cpu className="h-3 w-3 shrink-0" />
                   )}
                   <span className="truncate">
-                    {providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"} ·{" "}
-                    {providerStatus.model}
+                    {providerStatus.routing_mode === "automatic"
+                      ? !providerStatus.analysis_available
+                        ? "Cloud AI · Unavailable"
+                        : providerStatus.availability === "degraded"
+                          ? `Cloud AI · Backup (${
+                              providerStatus.fallback?.provider === "groq"
+                                ? "Groq"
+                                : providerStatus.fallback?.provider || "Backup"
+                            })`
+                          : "Cloud AI · Automatic"
+                      : `${
+                          providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"
+                        } · ${providerStatus.model}`}
                   </span>
                 </div>
               )}

@@ -4,6 +4,8 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Callable
+from typing import Any
 
 from app.analysis.admission import (
     get_shared_admission_controller,
@@ -14,6 +16,7 @@ from app.analysis.query_executor import RestrictedQueryExecutor
 from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings, get_settings
 from app.llm.contracts import LLMProvider
+from app.llm.routing import RoutingContext, routing_context_scope
 from app.models.dataset import Dataset
 from app.orchestration.agents.clarification import ClarificationAgent
 from app.orchestration.agents.interpreter import ResultInterpreterAgent
@@ -92,6 +95,7 @@ class OrchestrationService:
         user_id: uuid.UUID,
         request_id: str | None = None,
         conversation_context: str | None = None,
+        on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
     ) -> OrchestrationResult:
         """Run the end-to-end multi-agent LangGraph workflow."""
         async with self.admission.acquire_ticket(
@@ -104,6 +108,7 @@ class OrchestrationService:
                 request_id=request_id,
                 remaining_timeout=remaining_timeout,
                 conversation_context=conversation_context,
+                on_failover_event=on_failover_event,
             )
 
     async def _execute_workflow_internal(
@@ -114,6 +119,7 @@ class OrchestrationService:
         request_id: str | None = None,
         remaining_timeout: float | None = None,
         conversation_context: str | None = None,
+        on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
     ) -> OrchestrationResult:
         """Internal workflow execution within admission ticket."""
         req_id = request_id or str(uuid.uuid4())
@@ -180,12 +186,20 @@ class OrchestrationService:
             "trace_events": [],
         }
 
+        routing_ctx = RoutingContext(
+            request_id=req_id,
+            workflow_id=req_id,
+            remaining_deadline_fn=lambda: budget.remaining_seconds,
+            on_failover_event=on_failover_event,
+        )
+
         # 4. Execute graph asynchronously with deadline guard
         try:
-            final_state = await asyncio.wait_for(
-                compiled_graph.ainvoke(initial_state),
-                timeout=budget.remaining_seconds,
-            )
+            with routing_context_scope(routing_ctx):
+                final_state = await asyncio.wait_for(
+                    compiled_graph.ainvoke(initial_state),
+                    timeout=budget.remaining_seconds,
+                )
         except TimeoutError:
             tracer.record(
                 node="workflow",
@@ -228,6 +242,20 @@ class OrchestrationService:
             else (final_state.get("unsupported_reason") or "Analytical query processing")
         )
 
+        interp = final_state.get("interpretation")
+        provenance = routing_ctx.build_provenance(
+            configured_primary_provider=self.settings.llm_provider,
+            configured_primary_model=self.settings.llm_model,
+            interpretation_deterministic=bool(interp and interp.is_fallback),
+        )
+        evidence = final_state.get("evidence")
+        if evidence is not None:
+            evidence.provenance = provenance
+            if provenance.planning_provider:
+                evidence.provider = provenance.planning_provider
+            if provenance.planning_model:
+                evidence.model = provenance.planning_model
+
         return OrchestrationResult(
             request_id=req_id,
             dataset_id=dataset.id,
@@ -235,7 +263,7 @@ class OrchestrationService:
             question=question,
             intent=intent_desc,
             clarification=final_state.get("clarification"),
-            interpretation=final_state.get("interpretation"),
+            interpretation=interp,
             executed_sql=final_state.get("validated_sql"),
             columns=final_state.get("query_columns", []),
             rows=final_state.get("query_rows", []),
@@ -245,10 +273,11 @@ class OrchestrationService:
             truncated=final_state.get("truncated", False),
             unsupported_reason=final_state.get("unsupported_reason"),
             error_message=final_state.get("error_message"),
-            evidence=final_state.get("evidence"),
+            evidence=evidence,
             verification=final_state.get("verification"),
             trace_events=final_state.get("trace_events", tracer.get_events()),
             total_llm_calls=budget.llm_call_count,
             correction_attempts=budget.correction_count,
             total_duration_ms=total_duration_ms,
+            provenance=provenance,
         )

@@ -13,6 +13,7 @@ from app.analysis.contracts import (
     AnalyticalResultColumn,
     ExecutionEvidence,
 )
+from app.llm.routing.contracts import ProviderProvenance
 from app.verification.contracts import VerificationSummary
 
 
@@ -132,6 +133,7 @@ class OrchestrationResult(BaseModel):
     total_llm_calls: int = 0
     correction_attempts: int = 0
     total_duration_ms: float = 0.0
+    provenance: ProviderProvenance | None = None
 
     def to_legacy_query_result(self) -> AnalyticalQueryResult:
         """Convert orchestration result to backward-compatible AnalyticalQueryResult."""

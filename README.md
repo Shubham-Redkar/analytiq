@@ -879,7 +879,7 @@ Frontend and backend installation instructions, environment configuration, datab
 Following V1.0, AnalytIQ may evolve to support:
 
 - Read-only external PostgreSQL analysis.
-- Gemini, Groq (`docs/GROQ_SETUP.md`), and Ollama provider selection.
+- Gemini, Groq (`docs/GROQ_SETUP.md`), automatic cloud failover (`docs/PROVIDER_FAILOVER.md`), and Ollama provider selection.
 - Local-first AI inference.
 - Context-aware analytical follow-up questions.
 - Business metric definitions and semantic modeling.

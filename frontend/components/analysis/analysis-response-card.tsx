@@ -25,6 +25,47 @@ function capitalizeSentence(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+function formatProviderName(provider?: string | null): string {
+  if (!provider) return "Unknown";
+  switch (provider.toLowerCase()) {
+    case "gemini":
+      return "Google Gemini";
+    case "groq":
+      return "Groq";
+    case "ollama":
+      return "Ollama (Local)";
+    case "mock":
+      return "Mock";
+    default:
+      return provider;
+  }
+}
+
+function formatProviderProvenanceLabel(response: WorkflowAnalysisResponse): string | null {
+  const prov = response.provenance ?? response.evidence?.provenance;
+  if (prov) {
+    const planProv = prov.planning_provider;
+    const interpProv = prov.interpretation_provider;
+    if (planProv && interpProv && planProv !== interpProv) {
+      return `Planning: ${formatProviderName(planProv)} · Interpretation: ${formatProviderName(interpProv)}`;
+    }
+    if (planProv && prov.interpretation_deterministic) {
+      return `AI provider: ${formatProviderName(planProv)} · Interpretation: Deterministic`;
+    }
+    const activeProv = planProv || interpProv;
+    if (activeProv) {
+      if (prov.failover_occurred) {
+        return `AI provider: ${formatProviderName(activeProv)} · Automatically switched from ${formatProviderName(prov.configured_primary_provider)}`;
+      }
+      return `AI provider: ${formatProviderName(activeProv)}`;
+    }
+  }
+  if (response.evidence?.provider) {
+    return `AI provider: ${formatProviderName(response.evidence.provider)}`;
+  }
+  return null;
+}
+
 interface AnalysisResponseCardProps {
   response: WorkflowAnalysisResponse;
   onClarify?: (option: string) => void;
@@ -339,6 +380,12 @@ export function AnalysisResponseCard({ response, onClarify, onRetry }: AnalysisR
           <h3 className="text-base sm:text-lg font-semibold text-foreground leading-snug">
             {response.question}
           </h3>
+          {(() => {
+            const provLabel = formatProviderProvenanceLabel(response);
+            return provLabel ? (
+              <p className="text-[11px] text-muted-foreground pt-0.5">{provLabel}</p>
+            ) : null;
+          })()}
         </div>
 
         <button

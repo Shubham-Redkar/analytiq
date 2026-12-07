@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.analysis.contracts import AnalyticalResultColumn, ExecutionEvidence
+from app.llm.routing.contracts import ProviderProvenance
 from app.orchestration.contracts import (
     ClarificationOutput,
     InterpretationOutput,
@@ -39,6 +40,10 @@ class AnalysisStatusResponse(BaseModel):
     status: str
     error: str | None = None
     timestamp: datetime
+    routing_mode: str = "single"
+    availability: str | None = None
+    primary: dict[str, Any] | None = None
+    fallback: dict[str, Any] | None = None
 
 
 class AnalysisQueryResponse(BaseModel):
@@ -93,3 +98,4 @@ class WorkflowAnalysisResponse(BaseModel):
     total_llm_calls: int = 0
     correction_attempts: int = 0
     total_duration_ms: float = 0.0
+    provenance: ProviderProvenance | None = None
