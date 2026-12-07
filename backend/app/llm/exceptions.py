@@ -1,13 +1,26 @@
 """Exceptions raised by LLM providers with safe, categorized error definitions."""
 
+from typing import Any
+
 
 class LLMError(Exception):
     """Base exception for all LLM provider errors."""
 
-    def __init__(self, message: str, provider: str = "unknown") -> None:
+    def __init__(
+        self,
+        message: str,
+        provider: str = "unknown",
+        *,
+        retry_after_seconds: float | None = None,
+        fallback_eligible: bool | None = None,
+        rate_limit_metadata: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.provider = provider
+        self.retry_after_seconds = retry_after_seconds
+        self.fallback_eligible = fallback_eligible
+        self.rate_limit_metadata = rate_limit_metadata or {}
 
 
 class LLMProviderUnavailableError(LLMError):

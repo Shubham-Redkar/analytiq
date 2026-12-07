@@ -108,11 +108,11 @@ class _FakeModels:
         self._handler = handler
         self.calls: list[dict[str, Any]] = []
 
-    async def retrieve(self, **kwargs: Any) -> Any:
+    async def list(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
         if self._handler is not None:
             return await self._handler(**kwargs)
-        return SimpleNamespace(id=kwargs.get("model", "openai/gpt-oss-20b"))
+        return SimpleNamespace(data=[SimpleNamespace(id="openai/gpt-oss-20b")])
 
 
 class _FakeGroqClient:
@@ -248,7 +248,11 @@ async def test_groq_provider_structured_generation_and_usage_normalization() -> 
     resp = await provider.generate(req)
     assert resp.provider == "groq"
     assert resp.model == "openai/gpt-oss-20b"
-    assert resp.structured_data == plan_payload
+    assert resp.structured_data is not None
+    # Non-required null fields are omitted so Pydantic defaults (e.g. list) apply cleanly
+    assert "clarification_question" not in resp.structured_data
+    assert resp.structured_data["status"] == "ready"
+    assert resp.structured_data["sql"] == "SELECT COUNT(*) AS total_rows FROM dataset"
     assert resp.input_tokens == 150
     assert resp.output_tokens == 60
     assert resp.finish_reason == "STOP"
@@ -375,19 +379,31 @@ async def test_groq_error_classification_and_retry_behavior() -> None:
         await GroqProvider(api_key="gsk_test", max_retries=2, client=ctx_client).generate(req)
     assert len(ctx_client.completions.calls) == 1
 
-    # 429 Daily quota exhausted via header -> non-retryable LLMRateLimitError
+    # 429 Daily quota exhausted via header -> non-retryable LLMRateLimitError with metadata
     daily_client = _FakeGroqClient(
         lambda **_kw: (_ for _ in ()).throw(
             groq.RateLimitError(
                 "rate limit reached",
-                response=_make_httpx_response(429, {"x-ratelimit-remaining-requests": "0"}),
+                response=_make_httpx_response(
+                    429,
+                    {
+                        "x-ratelimit-limit-requests": "1000",
+                        "x-ratelimit-remaining-requests": "0",
+                        "x-ratelimit-reset-requests": "12h0m0s",
+                        "x-ratelimit-limit-tokens": "8000",
+                        "x-ratelimit-remaining-tokens": "6500",
+                    },
+                ),
                 body={},
             )
         )
     )
-    with pytest.raises(LLMRateLimitError):
+    with pytest.raises(LLMRateLimitError) as rl_exc:
         await GroqProvider(api_key="gsk_test", max_retries=2, client=daily_client).generate(req)
     assert len(daily_client.completions.calls) == 1
+    assert rl_exc.value.fallback_eligible is True
+    assert rl_exc.value.rate_limit_metadata["remaining_requests_rpd"] == 0
+    assert rl_exc.value.rate_limit_metadata["limit_tokens_tpm"] == 8000
 
     # 429 Transient RPM with short Retry-After -> retries once and succeeds
     attempt_counter = 0

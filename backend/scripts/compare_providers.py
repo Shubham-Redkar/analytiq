@@ -93,6 +93,8 @@ class _CountingProvider(LLMProvider):
             self.has_token_data = True
         if isinstance(resp.metadata.get("thinking_tokens"), int):
             self.thinking_tokens += int(resp.metadata["thinking_tokens"])
+        elif isinstance(resp.metadata.get("reasoning_tokens"), int):
+            self.thinking_tokens += int(resp.metadata["reasoning_tokens"])
         if isinstance(resp.metadata.get("total_tokens"), int):
             self.total_tokens += int(resp.metadata["total_tokens"])
         elif isinstance(resp.input_tokens, int) or isinstance(resp.output_tokens, int):

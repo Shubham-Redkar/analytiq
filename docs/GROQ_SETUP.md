@@ -27,7 +27,11 @@ AnalytIQ supports **Groq Cloud** as an explicitly selected cloud LLM provider al
 2. Open **API Keys** in the Groq Console and create a dedicated development key (for example, `analytiq-dev`).
 3. Copy the key immediately and store it securely — **never commit it to Git or paste it into public logs or chat**.
 4. Open **Settings -> Limits** (or **Limits** in Groq Console) to inspect your actual organization-wide RPM, RPD, TPM, and TPD limits and confirm free-tier eligibility / billing status.
-   - Published reference free-tier limits for `openai/gpt-oss-20b` are typically 30 RPM, 1,000 RPD, 8,000 TPM, and 200,000 TPD, though actual account limits depend on your Groq Console tier and must be verified directly in your dashboard.
+   - **User-Verified Account Limits (inspected December 7, 2026):**
+     - `openai/gpt-oss-20b`: **30 RPM**, **1,000 RPD**, **8,000 TPM**, **200,000 TPD**
+     - `openai/gpt-oss-120b`: **30 RPM**, **1,000 RPD**, **8,000 TPM**, **200,000 TPD**
+     - `qwen/qwen3.8-27b`: **30 RPM**, **1,000 RPD**, **8,000 TPM**, **200,000 TPD**
+   - Dashboard indicated an available **Upgrade to Dev Plan** option (pay-as-you-go pricing), indicating the account is on the free plan (payment method settings were not independently inspected).
 
 ---
 
@@ -86,10 +90,27 @@ Expected `/api/v1/analysis/status` response when Groq is configured:
 
 - Only the minimum bounded analytical context (dataset schema metadata, column types, and the user's question) is transmitted to Groq. Full uploaded files, raw unbounded datasets, database credentials, session cookies, and OAuth tokens are never transmitted.
 - Per Groq's *Your Data in GroqCloud* documentation, Groq does not train models on customer inputs/outputs, and **Zero Data Retention (ZDR)** can be enabled in Groq Console **Data Controls**. Unless ZDR is enabled for your organization, Groq may temporarily log inputs and outputs for up to 30 days for troubleshooting or abuse monitoring.
+- **User-Verified Account Privacy Configuration (December 7, 2026):**
+  - **Global ZDR:** Enabled
+  - **Inference APIs ZDR:** Enabled through global override
+  - **Batch processing:** Disabled
+  - **Fine-tuning and LoRA inference:** Disabled
+- Note: Enabling ZDR on Groq does **not** prevent external data transmission to Groq during cloud inference, nor does it alter Google Gemini's data retention policy.
 
 ---
 
-## 7. Restoring Gemini or Switching to Ollama
+## 7. Focused Live Evaluation Summary (M8.3.1)
+
+Controlled live evaluation using synthetic datasets (`openai/gpt-oss-20b`, `reasoning_effort="low"`, `include_reasoning=false`, strict `json_schema`) achieved:
+
+- **Stage 1 (Minimal Structured Generation):** PASS (`569.33 ms`, `465` total tokens including `26` reasoning tokens, canonical `StructuredAnalyticalPlan` valid).
+- **Stage 2 (5 Analytical Smoke Cases — `TC-01`, `TC-02`, `TC-06`, `TC-11`, `TC-23`):** `5/5` (`100.0%` strict accuracy, `0` provider errors, `8` attempts, `8,091` total tokens).
+- **Stage 3 (15-Case Focused Reliability Evaluation):** `15/15` (`100.0%` strict & safe-equivalent accuracy, `11/11` answerable, `1/1` clarification, `3/3` unsupported/adversarial, `11/11` post-grounding verifier acceptance, `0` unauthorized executions, `22` attempts, `22,448` total tokens including `904` reasoning tokens, `1,063.5 ms` mean latency).
+- **Stage 4 (Live Browser Verification):** Verified login, dataset selection, `Cloud AI · openai/gpt-oss-20b` indicator & Groq disclosure, grouped aggregation + follow-up, evidence SQL & fingerprint, conversation persistence, report generation, PDF/CSV export links, and light/dark themes.
+
+---
+
+## 8. Restoring Gemini or Switching to Ollama
 
 To restore **Google Gemini**:
 

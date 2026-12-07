@@ -62,6 +62,9 @@ def adapt_schema_for_groq(schema: dict[str, Any]) -> dict[str, Any]:
     Preserves the original canonical schema untouched while enforcing
     ``additionalProperties: false`` and full ``required`` lists on object nodes.
     """
+    if "$ref" in schema:
+        return {"$ref": schema["$ref"]}
+
     adapted: dict[str, Any] = {}
     for key, value in schema.items():
         if key in _STRIPPED_SCHEMA_KEYS:
@@ -128,6 +131,32 @@ def _extract_usage_metadata(response: Any) -> tuple[int | None, int | None, dict
         output_tokens if isinstance(output_tokens, int) else None,
         extra,
     )
+
+
+def _extract_rate_limit_metadata(headers: Any) -> dict[str, Any]:
+    """Extract normalized Groq rate-limit headers without exposing sensitive data."""
+    if headers is None or not hasattr(headers, "get"):
+        return {}
+    meta: dict[str, Any] = {}
+    for header_name, meta_key, is_int in (
+        ("x-ratelimit-limit-requests", "limit_requests_rpd", True),
+        ("x-ratelimit-remaining-requests", "remaining_requests_rpd", True),
+        ("x-ratelimit-reset-requests", "reset_requests_rpd", False),
+        ("x-ratelimit-limit-tokens", "limit_tokens_tpm", True),
+        ("x-ratelimit-remaining-tokens", "remaining_tokens_tpm", True),
+        ("x-ratelimit-reset-tokens", "reset_tokens_tpm", False),
+    ):
+        raw = headers.get(header_name)
+        if raw is None:
+            continue
+        if is_int:
+            try:
+                meta[meta_key] = int(raw)
+            except (TypeError, ValueError):
+                continue
+        else:
+            meta[meta_key] = str(raw)
+    return meta
 
 
 def _extract_retry_after(exc: Exception) -> float | None:
@@ -259,6 +288,7 @@ class GroqProvider(LLMProvider):
                     target_model=target_model,
                     duration_ms=duration_ms,
                     attempts=attempts,
+                    response_schema=request.response_schema,
                 )
                 self._last_generation_status = "verified"
                 self._last_generation_error = None
@@ -332,6 +362,7 @@ class GroqProvider(LLMProvider):
                 LLMAuthenticationError(
                     "Groq authentication failed. Check server GROQ_API_KEY configuration.",
                     provider="groq",
+                    fallback_eligible=False,
                 ),
                 False,
                 None,
@@ -341,16 +372,22 @@ class GroqProvider(LLMProvider):
                 LLMModelUnavailableError(
                     f"Groq model '{target_model}' was not found or is unavailable.",
                     provider="groq",
+                    fallback_eligible=True,
                 ),
                 False,
                 None,
             )
         if isinstance(exc, groq.RateLimitError) or code == 429:
             is_daily_exhausted = _is_daily_quota_exhausted(exc, msg_lower)
+            resp_obj = getattr(exc, "response", None)
+            rl_meta = _extract_rate_limit_metadata(getattr(resp_obj, "headers", None))
             return (
                 LLMRateLimitError(
                     "Groq rate limit or quota exceeded. Please retry shortly.",
                     provider="groq",
+                    retry_after_seconds=retry_after,
+                    fallback_eligible=True,
+                    rate_limit_metadata=rl_meta,
                 ),
                 not is_daily_exhausted,
                 retry_after if not is_daily_exhausted else None,
@@ -366,6 +403,7 @@ class GroqProvider(LLMProvider):
                     LLMContextLimitExceededError(
                         "Groq request exceeded model context/token limits.",
                         provider="groq",
+                        fallback_eligible=False,
                     ),
                     False,
                     None,
@@ -374,6 +412,7 @@ class GroqProvider(LLMProvider):
                 LLMInvalidResponseError(
                     f"Groq rejected request (HTTP {code or 400}).",
                     provider="groq",
+                    fallback_eligible=False,
                 ),
                 False,
                 None,
@@ -383,6 +422,8 @@ class GroqProvider(LLMProvider):
                 LLMProviderOverloadError(
                     f"Groq service temporarily unavailable (HTTP {code or 500}).",
                     provider="groq",
+                    retry_after_seconds=retry_after,
+                    fallback_eligible=True,
                 ),
                 True,
                 retry_after,
@@ -391,6 +432,7 @@ class GroqProvider(LLMProvider):
             LLMProviderUnavailableError(
                 f"Groq API error (HTTP {code or 'unknown'}).",
                 provider="groq",
+                fallback_eligible=True,
             ),
             False,
             None,
@@ -403,6 +445,7 @@ class GroqProvider(LLMProvider):
         target_model: str,
         duration_ms: float,
         attempts: int,
+        response_schema: dict[str, Any] | None = None,
     ) -> LLMResponse:
         choices = getattr(response, "choices", None)
         if not choices:
@@ -442,6 +485,12 @@ class GroqProvider(LLMProvider):
                 provider="groq",
             )
 
+        if response_schema is not None:
+            orig_required = set(response_schema.get("required") or [])
+            parsed_json = {
+                k: v for k, v in parsed_json.items() if v is not None or k in orig_required
+            }
+
         input_tokens, output_tokens, usage_extra = _extract_usage_metadata(response)
         metadata: dict[str, Any] = {
             "processing_mode": "cloud",
@@ -471,13 +520,25 @@ class GroqProvider(LLMProvider):
         self._last_generation_at = time.monotonic()
 
     async def health_check(self) -> LLMHealthStatus:
-        """Lightweight metadata check via models.retrieve combined with recent generation status."""
+        """Lightweight metadata check via models.list combined with recent generation status."""
         probe_timeout = min(self.connect_timeout, 5.0)
         try:
-            await asyncio.wait_for(
-                self._client.models.retrieve(model=self.model),
+            models_resp = await asyncio.wait_for(
+                self._client.models.list(),
                 timeout=probe_timeout,
             )
+            model_ids = {
+                getattr(item, "id", None) for item in (getattr(models_resp, "data", None) or [])
+            }
+            if self.model not in model_ids:
+                return LLMHealthStatus(
+                    available=False,
+                    provider="groq",
+                    model=self.model,
+                    status="model_unavailable",
+                    error=f"Configured Groq model '{self.model}' was not found.",
+                    metadata={"processing_mode": "cloud", "metadata_available": False},
+                )
             now = time.monotonic()
             gen_status = self._last_generation_status
             gen_age = now - self._last_generation_at
