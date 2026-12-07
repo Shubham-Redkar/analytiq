@@ -724,7 +724,13 @@ export function AnalysisWorkspace({
                   )}
                   title={
                     providerStatus.processing_mode === "cloud"
-                      ? `Cloud-assisted planning via ${providerStatus.provider} (${providerStatus.model}). Schema and question context are sent to Google; calculations run locally in DuckDB.`
+                      ? `Cloud-assisted planning via ${providerStatus.provider} (${providerStatus.model}). Schema and question context are sent to ${
+                          providerStatus.provider === "groq"
+                            ? "Groq"
+                            : providerStatus.provider === "gemini"
+                              ? "Google"
+                              : "an external cloud provider"
+                        }; calculations run locally in DuckDB.`
                       : `Local AI planning via ${providerStatus.provider} (${providerStatus.model}).`
                   }
                 >

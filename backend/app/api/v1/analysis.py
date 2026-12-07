@@ -85,7 +85,7 @@ async def check_analysis_status(
         analysis_available=health.available,
         provider=health.provider,
         model=health.model,
-        processing_mode="cloud" if health.provider == "gemini" else "local",
+        processing_mode="cloud" if health.provider in ("gemini", "groq") else "local",
         status=health.status,
         error=health.error,
         timestamp=health.timestamp,

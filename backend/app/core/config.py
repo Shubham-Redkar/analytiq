@@ -174,7 +174,7 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     llm_provider: str = Field(
         default="ollama",
-        description="Active LLM provider: 'ollama', 'gemini', or 'mock' (test/dev only).",
+        description="Active LLM provider: 'ollama', 'gemini', 'groq', or 'mock' (test/dev only).",
     )
     llm_model: str = Field(
         default="qwen2.5:7b",
@@ -187,6 +187,10 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = Field(
         default=SecretStr(""),
         description="Server-side Google Gemini API key (required when LLM_PROVIDER=gemini).",
+    )
+    groq_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Server-side Groq Cloud API key (required when LLM_PROVIDER=groq).",
     )
     llm_temperature: float = Field(
         default=0.0,
@@ -291,9 +295,10 @@ class Settings(BaseSettings):
     @classmethod
     def validate_llm_provider(cls, value: str) -> str:
         provider = str(value).strip().lower()
-        if provider not in ("ollama", "gemini", "mock"):
+        if provider not in ("ollama", "gemini", "groq", "mock"):
             raise ValueError(
-                f"Unsupported LLM provider '{value}'. Must be 'ollama', 'gemini', or 'mock'."
+                f"Unsupported LLM provider '{value}'. "
+                "Must be 'ollama', 'gemini', 'groq', or 'mock'."
             )
         return provider
 
@@ -335,6 +340,14 @@ class Settings(BaseSettings):
             if not model_name or ":" in model_name:
                 raise ValueError(
                     f"LLM_MODEL '{self.llm_model}' is not a valid Gemini model identifier."
+                )
+        if self.llm_provider == "groq":
+            if not self.groq_api_key.get_secret_value().strip():
+                raise ValueError("GROQ_API_KEY is required when LLM_PROVIDER is 'groq'.")
+            model_name = self.llm_model.strip()
+            if not model_name or ":" in model_name:
+                raise ValueError(
+                    f"LLM_MODEL '{self.llm_model}' is not a valid Groq model identifier."
                 )
         if self.google_oauth_enabled:
             if (
