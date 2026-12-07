@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import uuid
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -32,6 +34,7 @@ from app.llm import (
 )
 from app.llm.providers.groq import adapt_schema_for_groq
 from app.llm.routing import RoutingContext, routing_context_scope
+from app.models.dataset import Dataset
 from app.orchestration.agents.clarification import ClarificationAgent
 from app.orchestration.agents.interpreter import ResultInterpreterAgent
 from app.orchestration.agents.supervisor import SupervisorAgent
@@ -565,3 +568,191 @@ async def test_status_endpoint_automatic_routing_and_schema_ref_regression(
     adapted = adapt_schema_for_groq(nested_schema)
     assert adapted["properties"]["item"] == {"$ref": "#/$defs/Item"}
     assert adapted["$defs"]["Item"]["additionalProperties"] is False
+
+
+@pytest.mark.asyncio
+async def test_direct_query_failover_accounting_and_unknown_tokens(
+    tmp_path: Path,
+) -> None:
+    """Verify Direct Query failover, RoutingContext isolation, unknown tokens, and close()."""
+    from app.analysis.service import AnalysisService
+    from app.llm.routing import get_current_routing_context
+    from app.services.storage import storage_service
+
+    ds_id = uuid.uuid4()
+    parquet_path = tmp_path / f"{ds_id}.parquet"
+    conn = duckdb.connect()
+    conn.sql(
+        "SELECT * FROM (VALUES ('North', 100.0), ('South', 200.0)) AS t(region, revenue)"
+    ).to_parquet(str(parquet_path))
+    conn.close()
+
+    dataset = Dataset(
+        id=ds_id,
+        owner_id=uuid.uuid4(),
+        name="direct_query_test.csv",
+        original_filename="direct_query_test.csv",
+        file_format="csv",
+        file_size_bytes=128,
+        row_count=2,
+        column_count=2,
+        status="ready",
+        schema_json={
+            "columns": [
+                {"name": "region", "dtype": "object", "semantic_type": "dimension"},
+                {"name": "revenue", "dtype": "float64", "semantic_type": "measure"},
+            ]
+        },
+        profile_json={"columns": {}},
+    )
+
+    closed_providers: list[str] = []
+
+    class _ClosingProvider(_ScriptedProvider):
+        async def close(self) -> None:
+            closed_providers.append(self.name)
+
+    async def _fail_gemini(_req: LLMRequest) -> LLMResponse:
+        raise LLMProviderUnavailableError("503", provider="gemini", fallback_eligible=True)
+
+    async def _ok_groq_unknown_tokens(_req: LLMRequest) -> LLMResponse:
+        return LLMResponse(
+            content=json.dumps(
+                {
+                    "status": "ready",
+                    "intent": "Total revenue",
+                    "sql": "SELECT SUM(revenue) AS total_rev FROM dataset",
+                }
+            ),
+            provider="groq",
+            model="openai/gpt-oss-20b",
+            input_tokens=None,
+            output_tokens=None,
+            metadata={},
+        )
+
+    p = _ClosingProvider("gemini", "gemini-3.5-flash-lite", _fail_gemini)
+    f = _ClosingProvider("groq", "openai/gpt-oss-20b", _ok_groq_unknown_tokens)
+    router = FailoverLLMRouter(
+        primary_provider=p,
+        fallback_provider=f,
+        primary_name="gemini",
+        primary_model="gemini-3.5-flash-lite",
+        fallback_name="groq",
+        fallback_model="openai/gpt-oss-20b",
+        primary_breaker=CircuitBreaker(provider_name="gemini", model_name="gemini-3.5-flash-lite"),
+        fallback_breaker=CircuitBreaker(provider_name="groq", model_name="openai/gpt-oss-20b"),
+    )
+
+    orig_get_path = storage_service.get_parquet_file_path
+    storage_service.get_parquet_file_path = lambda _id: parquet_path  # type: ignore[method-assign]
+    try:
+        svc = AnalysisService(
+            llm_provider=router,
+            settings=Settings(_env_file=None),  # type: ignore[call-arg]
+        )
+        assert get_current_routing_context() is None
+        res = await svc.run_analysis(dataset=dataset, question="What is total revenue?")
+        assert get_current_routing_context() is None
+        assert res.status == "completed"
+        assert res.rows == [[300.0]]
+        assert res.evidence is not None
+        assert res.evidence.provider == "groq"
+        prov = res.evidence.provenance
+        assert prov is not None
+        assert prov.failover_occurred is True
+        assert prov.actual_attempts == 2
+        assert prov.logical_calls == 1
+        assert prov.total_tokens is None
+        assert prov.attempts[0].outcome == "failed"
+        assert prov.attempts[1].outcome == "success"
+        assert prov.attempts[1].usage_available is False
+    finally:
+        storage_service.get_parquet_file_path = orig_get_path  # type: ignore[method-assign]
+        await router.close()
+
+    assert closed_providers == ["gemini", "groq"]
+
+
+@pytest.mark.asyncio
+async def test_both_providers_unavailable_and_factory_sdk_retries() -> None:
+    """Verify both-circuits-open zero-dispatch error and max_retries=0 on wrapped providers."""
+    from app.llm.factory import create_llm_provider
+    from app.llm.routing import RoutingContext, routing_context_scope
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        gemini_api_key="test-gemini-key",
+        groq_api_key="test-groq-key",
+        llm_failover_enabled=True,
+        llm_fallback_provider="groq",
+        llm_fallback_model="openai/gpt-oss-20b",
+    )
+    router_from_factory = create_llm_provider(settings)
+    assert isinstance(router_from_factory, FailoverLLMRouter)
+    assert getattr(router_from_factory.primary, "max_retries", None) == 0
+    assert getattr(router_from_factory.fallback, "max_retries", None) == 0
+    await router_from_factory.close()
+
+    clock = [100.0]
+    p_calls = 0
+    f_calls = 0
+
+    def _p(_r: LLMRequest) -> LLMResponse:
+        nonlocal p_calls
+        p_calls += 1
+        raise LLMRateLimitError("429", provider="gemini", fallback_eligible=True)
+
+    def _f(_r: LLMRequest) -> LLMResponse:
+        nonlocal f_calls
+        f_calls += 1
+        raise LLMRateLimitError("429", provider="groq", fallback_eligible=False)
+
+    pb = CircuitBreaker(
+        provider_name="gemini",
+        model_name="gemini-3.5-flash-lite",
+        failure_threshold=1,
+        clock=lambda: clock[0],
+    )
+    fb = CircuitBreaker(
+        provider_name="groq",
+        model_name="openai/gpt-oss-20b",
+        failure_threshold=1,
+        clock=lambda: clock[0],
+    )
+    router = FailoverLLMRouter(
+        primary_provider=_ScriptedProvider("gemini", "gemini-3.5-flash-lite", _p),
+        fallback_provider=_ScriptedProvider("groq", "openai/gpt-oss-20b", _f),
+        primary_name="gemini",
+        primary_model="gemini-3.5-flash-lite",
+        fallback_name="groq",
+        fallback_model="openai/gpt-oss-20b",
+        primary_breaker=pb,
+        fallback_breaker=fb,
+    )
+
+    # First call opens both circuits
+    with pytest.raises(LLMRateLimitError):
+        await router.generate(
+            LLMRequest(
+                messages=[ChatMessage(role=MessageRole.USER, content="q1")],
+                model="gemini-3.5-flash-lite",
+            )
+        )
+    assert p_calls == 1 and f_calls == 1
+
+    # Second call sees both circuits OPEN -> zero provider dispatches, circuit_bypasses == 2
+    ctx = RoutingContext(request_id="both-open-req")
+    with routing_context_scope(ctx):
+        with pytest.raises(LLMProviderUnavailableError):
+            await router.generate(
+                LLMRequest(
+                    messages=[ChatMessage(role=MessageRole.USER, content="q2")],
+                    model="gemini-3.5-flash-lite",
+                )
+            )
+    assert p_calls == 1 and f_calls == 1
+    assert ctx.circuit_bypasses == 2
+    assert len(ctx.attempts) == 0
