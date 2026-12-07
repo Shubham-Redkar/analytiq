@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.llm.routing.contracts import ProviderProvenance
+
 
 class PlanStatus(StrEnum):
     """Lifecycle status of a structured analytical plan."""
@@ -135,6 +137,7 @@ class ExecutionEvidence(BaseModel):
     prompt_version: str
     correction_attempts: int = 0
     token_usage: dict[str, int | None] = Field(default_factory=dict)
+    provenance: ProviderProvenance | None = None
 
 
 class AnalyticalResultColumn(BaseModel):

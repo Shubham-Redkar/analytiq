@@ -434,28 +434,31 @@ export function DatasetDetailContent({ id }: { id: string }) {
       </div>
 
       {/* Navigation Tabs */}
-      <div className="border-b border-border/80 mb-6">
-        <nav className="flex space-x-6 text-sm font-semibold" aria-label="Dataset Exploration Tabs">
+      <div className="border-b border-border/80 mb-6 overflow-x-auto min-w-0">
+        <nav
+          className="flex min-w-max space-x-6 text-sm font-semibold"
+          aria-label="Dataset Exploration Tabs"
+        >
           <button
             onClick={() => setActiveTab("preview")}
-            className={`pb-3.5 border-b-2 transition-colors flex items-center gap-2 cursor-pointer ${
+            className={`whitespace-nowrap pb-3.5 border-b-2 transition-colors flex items-center gap-2 cursor-pointer ${
               activeTab === "preview"
                 ? "border-primary text-primary"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            <TableIcon className="h-4 w-4" />
+            <TableIcon className="h-4 w-4 shrink-0" />
             Data Preview
           </button>
           <button
             onClick={() => setActiveTab("schema")}
-            className={`pb-3.5 border-b-2 transition-colors flex items-center gap-2 cursor-pointer ${
+            className={`whitespace-nowrap pb-3.5 border-b-2 transition-colors flex items-center gap-2 cursor-pointer ${
               activeTab === "schema"
                 ? "border-primary text-primary"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            <Layers className="h-4 w-4" />
+            <Layers className="h-4 w-4 shrink-0" />
             Schema Definition ({columns.length})
           </button>
           <button

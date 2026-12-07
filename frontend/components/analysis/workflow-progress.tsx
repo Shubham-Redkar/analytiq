@@ -18,6 +18,10 @@ const STAGE_LABELS: Record<string, { label: string; desc: string }> = {
     label: "Understanding your question",
     desc: "Analyzing intent and parameters...",
   },
+  routing: {
+    label: "Switching to backup AI provider",
+    desc: "The primary AI provider is temporarily unavailable. Continuing with the backup provider.",
+  },
   schema_grounding: {
     label: "Checking dataset information",
     desc: "Grounding question against dataset columns...",

@@ -174,7 +174,7 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     llm_provider: str = Field(
         default="ollama",
-        description="Active LLM provider: 'ollama', 'gemini', or 'mock' (test/dev only).",
+        description="Active LLM provider: 'ollama', 'gemini', 'groq', or 'mock' (test/dev only).",
     )
     llm_model: str = Field(
         default="qwen2.5:7b",
@@ -187,6 +187,46 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = Field(
         default=SecretStr(""),
         description="Server-side Google Gemini API key (required when LLM_PROVIDER=gemini).",
+    )
+    groq_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="Server-side Groq Cloud API key (required when LLM_PROVIDER=groq).",
+    )
+    llm_failover_enabled: bool = Field(
+        default=False,
+        description="Enable automatic cloud provider failover (e.g. Gemini -> Groq).",
+    )
+    llm_fallback_provider: str = Field(
+        default="",
+        description="Optional automatic fallback cloud provider ('groq' or 'mock' in tests).",
+    )
+    llm_fallback_model: str = Field(
+        default="",
+        description="Model identifier for the configured fallback LLM provider.",
+    )
+    llm_circuit_failure_threshold: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description="Consecutive eligible failures before opening a provider circuit breaker.",
+    )
+    llm_circuit_initial_cooldown_seconds: float = Field(
+        default=30.0,
+        ge=1.0,
+        le=3600.0,
+        description="Initial transient cooldown in seconds when a circuit opens.",
+    )
+    llm_circuit_max_cooldown_seconds: float = Field(
+        default=300.0,
+        ge=5.0,
+        le=86400.0,
+        description="Maximum exponential transient cooldown in seconds.",
+    )
+    llm_circuit_unknown_rate_limit_cooldown_seconds: float = Field(
+        default=60.0,
+        ge=1.0,
+        le=3600.0,
+        description="Conservative cooldown in seconds for rate limits without reset metadata.",
     )
     llm_temperature: float = Field(
         default=0.0,
@@ -287,13 +327,27 @@ class Settings(BaseSettings):
         description="Maximum CPU threads allocated to DuckDB analytical queries.",
     )
 
+    @field_validator("llm_fallback_provider", mode="before")
+    @classmethod
+    def validate_llm_fallback_provider(cls, value: str) -> str:
+        provider = str(value).strip().lower()
+        if not provider:
+            return ""
+        if provider not in ("groq", "gemini", "mock"):
+            raise ValueError(
+                f"Unsupported fallback LLM provider '{value}'. "
+                "Must be 'groq', 'gemini', or 'mock' (test only)."
+            )
+        return provider
+
     @field_validator("llm_provider", mode="before")
     @classmethod
     def validate_llm_provider(cls, value: str) -> str:
         provider = str(value).strip().lower()
-        if provider not in ("ollama", "gemini", "mock"):
+        if provider not in ("ollama", "gemini", "groq", "mock"):
             raise ValueError(
-                f"Unsupported LLM provider '{value}'. Must be 'ollama', 'gemini', or 'mock'."
+                f"Unsupported LLM provider '{value}'. "
+                "Must be 'ollama', 'gemini', 'groq', or 'mock'."
             )
         return provider
 
@@ -335,6 +389,46 @@ class Settings(BaseSettings):
             if not model_name or ":" in model_name:
                 raise ValueError(
                     f"LLM_MODEL '{self.llm_model}' is not a valid Gemini model identifier."
+                )
+        if self.llm_provider == "groq":
+            if not self.groq_api_key.get_secret_value().strip():
+                raise ValueError("GROQ_API_KEY is required when LLM_PROVIDER is 'groq'.")
+            model_name = self.llm_model.strip()
+            if not model_name or ":" in model_name:
+                raise ValueError(
+                    f"LLM_MODEL '{self.llm_model}' is not a valid Groq model identifier."
+                )
+        if self.llm_circuit_max_cooldown_seconds < self.llm_circuit_initial_cooldown_seconds:
+            raise ValueError(
+                "LLM_CIRCUIT_MAX_COOLDOWN_SECONDS must be >= LLM_CIRCUIT_INITIAL_COOLDOWN_SECONDS."
+            )
+        if self.llm_failover_enabled:
+            if self.llm_provider == "ollama":
+                raise ValueError(
+                    "Automatic cloud failover cannot be enabled when LLM_PROVIDER is 'ollama'."
+                )
+            fb_provider = self.llm_fallback_provider.strip().lower()
+            if not fb_provider:
+                raise ValueError(
+                    "LLM_FALLBACK_PROVIDER is required when LLM_FAILOVER_ENABLED is True."
+                )
+            if fb_provider == self.llm_provider:
+                raise ValueError(
+                    "LLM_FALLBACK_PROVIDER must differ from LLM_PROVIDER (no cyclic routing)."
+                )
+            if self.environment == "production" and fb_provider == "mock":
+                raise ValueError("LLM_FALLBACK_PROVIDER cannot be 'mock' in production.")
+            fb_model = self.llm_fallback_model.strip()
+            if not fb_model or (fb_provider in ("groq", "gemini") and ":" in fb_model):
+                raise ValueError(
+                    f"LLM_FALLBACK_MODEL '{self.llm_fallback_model}' is invalid "
+                    f"for fallback provider '{fb_provider}'."
+                )
+            if fb_provider == "groq" and not self.groq_api_key.get_secret_value().strip():
+                raise ValueError("GROQ_API_KEY is required when LLM_FALLBACK_PROVIDER is 'groq'.")
+            if fb_provider == "gemini" and not self.gemini_api_key.get_secret_value().strip():
+                raise ValueError(
+                    "GEMINI_API_KEY is required when LLM_FALLBACK_PROVIDER is 'gemini'."
                 )
         if self.google_oauth_enabled:
             if (

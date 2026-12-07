@@ -87,7 +87,7 @@ export function EvidencePanel({
         </div>
 
         {verification?.verified_explanation && (
-          <p className="text-muted-foreground text-xs pt-1 border-t border-border/40 font-mono bg-muted/30 p-2 rounded-md">
+          <p className="text-muted-foreground text-xs pt-1 border-t border-border/40 font-mono bg-muted/30 p-2 rounded-md break-words overflow-x-auto">
             {verification.verified_explanation}
           </p>
         )}
@@ -209,6 +209,15 @@ export function EvidencePanel({
             <span>Returned Rows:</span>
             <span className="font-mono text-foreground">{evidence.returned_row_count}</span>
           </div>
+          {(evidence.provenance || evidence.provider) && (
+            <div className="flex justify-between gap-2">
+              <span>AI Provider:</span>
+              <span className="font-mono text-foreground text-right">
+                {evidence.provenance?.planning_provider || evidence.provider}
+                {evidence.provenance?.failover_occurred ? " (failover)" : ""}
+              </span>
+            </div>
+          )}
         </div>
       )}
 

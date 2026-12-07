@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 def test_production_config_fails_fast_on_insecure_settings() -> None:
     """Insecure production settings must fail validation at startup."""
     base = {
+        "_env_file": None,
         "environment": "production",
         "debug": False,
         "postgres_password": "strong-prod-password",

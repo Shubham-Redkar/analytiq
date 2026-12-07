@@ -199,13 +199,13 @@ class TestLLMFactory:
     """Verify factory dependency injection and configuration mapping."""
 
     def test_factory_creates_ollama_by_default(self) -> None:
-        cfg = Settings(llm_provider="ollama", llm_model="llama3.2:latest")
+        cfg = Settings(_env_file=None, llm_provider="ollama", llm_model="llama3.2:latest")  # type: ignore[call-arg]
         p = create_llm_provider(settings=cfg)
         assert isinstance(p, OllamaProvider)
         assert p.model == "llama3.2:latest"
 
     def test_factory_creates_mock_provider(self) -> None:
-        cfg = Settings(llm_provider="mock", llm_model="mock-test")
+        cfg = Settings(_env_file=None, llm_provider="mock", llm_model="mock-test")  # type: ignore[call-arg]
         p = create_llm_provider(settings=cfg)
         assert isinstance(p, MockLLMProvider)
         assert p.model == "mock-test"

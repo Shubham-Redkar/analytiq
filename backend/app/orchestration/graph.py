@@ -29,9 +29,12 @@ from app.core.config import Settings
 from app.llm.contracts import LLMProvider
 from app.llm.exceptions import (
     LLMAuthenticationError,
+    LLMProviderUnavailableError,
     LLMRateLimitError,
     LLMSafetyBlockedError,
+    LLMTimeoutError,
 )
+from app.llm.routing import get_current_routing_context
 from app.orchestration.agents.clarification import ClarificationAgent
 from app.orchestration.agents.interpreter import ResultInterpreterAgent
 from app.orchestration.agents.supervisor import SupervisorAgent
@@ -246,6 +249,9 @@ def build_analytical_workflow_graph(
             }
 
         budget.record_llm_call()
+        routing_ctx = get_current_routing_context()
+        if routing_ctx is not None:
+            routing_ctx.stage = "correction" if feedback else "planning"
         try:
             curr_plan = state.get("plan")
             if feedback and curr_plan and curr_plan.sql:
@@ -261,6 +267,26 @@ def build_analytical_workflow_graph(
                     context=ctx,
                     conversation_context=state.get("conversation_context"),
                 )
+        except (LLMProviderUnavailableError, LLMTimeoutError) as e:
+            duration_ms = (time.monotonic() - t0) * 1000
+            logger.warning("Analytical planner provider unavailable: %s", type(e).__name__)
+            tracer.record(
+                node=WorkflowNodeName.PLANNER,
+                action="generate_plan_error",
+                duration_ms=duration_ms,
+                status="error",
+                details={"error": "provider_unavailable"},
+            )
+            return {
+                "status": OrchestrationStatus.TIMEOUT
+                if isinstance(e, LLMTimeoutError)
+                else OrchestrationStatus.FAILED,
+                "error_message": (
+                    "AI analysis is temporarily unavailable. Please try again later. "
+                    "Your datasets and previous analyses remain accessible."
+                ),
+                "trace_events": tracer.get_events(),
+            }
         except LLMRateLimitError as e:
             duration_ms = (time.monotonic() - t0) * 1000
             logger.warning("Analytical planner rate limited: %s", e)
@@ -623,6 +649,9 @@ def build_analytical_workflow_graph(
         columns = state.get("query_columns", [])
         rows = state.get("query_rows", [])
         evidence = state.get("evidence")
+        routing_ctx = get_current_routing_context()
+        if routing_ctx is not None:
+            routing_ctx.stage = "interpretation"
 
         interpretation, claims = await interpreter.interpret(
             question=question,

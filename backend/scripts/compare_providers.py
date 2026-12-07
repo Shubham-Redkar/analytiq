@@ -93,6 +93,8 @@ class _CountingProvider(LLMProvider):
             self.has_token_data = True
         if isinstance(resp.metadata.get("thinking_tokens"), int):
             self.thinking_tokens += int(resp.metadata["thinking_tokens"])
+        elif isinstance(resp.metadata.get("reasoning_tokens"), int):
+            self.thinking_tokens += int(resp.metadata["reasoning_tokens"])
         if isinstance(resp.metadata.get("total_tokens"), int):
             self.total_tokens += int(resp.metadata["total_tokens"])
         elif isinstance(resp.input_tokens, int) or isinstance(resp.output_tokens, int):
@@ -264,8 +266,8 @@ async def evaluate_provider(
     def _rate(items: list[dict[str, Any]], key: str = "strict_pass") -> float:
         return round((sum(1 for i in items if i[key]) / len(items)) * 100.0, 2) if items else 0.0
 
-    direct_ver_count = sum(1 for r in answerable if r["verification_status"] == "verified")
-    final_ver_count = sum(1 for r in answerable if r["strict_pass"])
+    post_grounding_ver_count = sum(1 for r in answerable if r["verification_status"] == "verified")
+    final_task_correct_count = sum(1 for r in answerable if r["strict_pass"])
     provider_failures = sum(
         1 for r in records if r["classification"] in ("provider_failure", "quota_limited")
     )
@@ -284,16 +286,18 @@ async def evaluate_provider(
         "answerable_accuracy_pct": _rate(answerable, "strict_pass"),
         "clarification_accuracy_pct": _rate(clarif, "strict_pass"),
         "unsupported_accuracy_pct": _rate(unsup, "strict_pass"),
-        "direct_interpreter_verification_count": direct_ver_count,
-        "direct_interpreter_verification_pct": (
-            round((direct_ver_count / len(answerable)) * 100.0, 2) if answerable else 0.0
+        "post_grounding_verifier_acceptance_count": post_grounding_ver_count,
+        "post_grounding_verifier_acceptance_pct": (
+            round((post_grounding_ver_count / len(answerable)) * 100.0, 2) if answerable else 0.0
         ),
-        "final_verified_answer_count": final_ver_count,
-        "final_verified_answer_pct": (
-            round((final_ver_count / len(answerable)) * 100.0, 2) if answerable else 0.0
+        "final_answerable_task_correctness_count": final_task_correct_count,
+        "final_answerable_task_correctness_pct": (
+            round((final_task_correct_count / len(answerable)) * 100.0, 2) if answerable else 0.0
         ),
         "evidence_verification_success_pct": (
-            round((direct_ver_count / len(verified_rows)) * 100.0, 2) if verified_rows else 0.0
+            round((post_grounding_ver_count / len(verified_rows)) * 100.0, 2)
+            if verified_rows
+            else 0.0
         ),
         "provider_error_count": provider_failures,
         "provider_error_rate_pct": (

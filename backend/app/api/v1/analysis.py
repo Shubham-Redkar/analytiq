@@ -5,6 +5,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
@@ -81,14 +82,19 @@ async def check_analysis_status(
 ) -> AnalysisStatusResponse:
     """Lightweight diagnostic probe verifying LLM provider availability."""
     health = await llm_provider.health_check()
+    meta = health.metadata or {}
     return AnalysisStatusResponse(
         analysis_available=health.available,
         provider=health.provider,
         model=health.model,
-        processing_mode="cloud" if health.provider == "gemini" else "local",
+        processing_mode="cloud" if health.provider in ("gemini", "groq") else "local",
         status=health.status,
         error=health.error,
         timestamp=health.timestamp,
+        routing_mode=str(meta.get("routing_mode", "single")),
+        availability=meta.get("availability"),
+        primary=meta.get("primary"),
+        fallback=meta.get("fallback"),
     )
 
 
@@ -312,6 +318,7 @@ async def execute_dataset_workflow_stream(
 
             # Execute workflow concurrently with periodic SSE keepalive comments to
             # prevent proxy / client timeouts
+            failover_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             workflow_task = asyncio.create_task(
                 orchestration_service.execute_workflow(
                     dataset=dataset,
@@ -319,6 +326,7 @@ async def execute_dataset_workflow_stream(
                     user_id=current_user.id,
                     request_id=request_id,
                     conversation_context=conv_context,
+                    on_failover_event=failover_queue.put_nowait,
                 )
             )
 
@@ -326,6 +334,23 @@ async def execute_dataset_workflow_stream(
             assert active_task is not None
 
             while not active_task.done():
+                while not failover_queue.empty():
+                    fo_payload = failover_queue.get_nowait()
+                    fo_evt = StreamProgressEvent(
+                        request_id=request_id,
+                        seq=seq,
+                        event_type="provider_failover",
+                        stage=str(fo_payload.get("stage", "routing")),
+                        stage_name=str(
+                            fo_payload.get("stage_name", "Switching to backup AI provider")
+                        ),
+                        status="running",
+                        elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
+                        payload=fo_payload,
+                    )
+                    seq += 1
+                    yield f"data: {fo_evt.model_dump_json()}\n\n"
+
                 if cancel_event.is_set():
                     active_task.cancel()
                     cancelled_evt = StreamProgressEvent(
@@ -339,9 +364,24 @@ async def execute_dataset_workflow_stream(
                     return
 
                 done, _ = await asyncio.wait([active_task], timeout=2.0)
-                if not done:
+                if not done and failover_queue.empty():
                     # Send standard SSE keepalive comment to maintain active socket
                     yield ": keepalive\n\n"
+
+            while not failover_queue.empty():
+                fo_payload = failover_queue.get_nowait()
+                fo_evt = StreamProgressEvent(
+                    request_id=request_id,
+                    seq=seq,
+                    event_type="provider_failover",
+                    stage=str(fo_payload.get("stage", "routing")),
+                    stage_name=str(fo_payload.get("stage_name", "Switching to backup AI provider")),
+                    status="running",
+                    elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
+                    payload=fo_payload,
+                )
+                seq += 1
+                yield f"data: {fo_evt.model_dump_json()}\n\n"
 
             result = await active_task
 

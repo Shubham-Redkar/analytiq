@@ -23,12 +23,23 @@ from app.llm.exceptions import (
 )
 from app.llm.factory import create_llm_provider
 from app.llm.providers.gemini import GeminiProvider
+from app.llm.providers.groq import GroqProvider
 from app.llm.providers.mock import MockLLMProvider
 from app.llm.providers.ollama import OllamaProvider
+from app.llm.routing import (
+    CircuitBreaker,
+    CircuitState,
+    FailoverLLMRouter,
+    ProviderProvenance,
+)
 
 __all__ = [
     "ChatMessage",
+    "CircuitBreaker",
+    "CircuitState",
+    "FailoverLLMRouter",
     "GeminiProvider",
+    "GroqProvider",
     "LLMAuthenticationError",
     "LLMContextLimitExceededError",
     "LLMError",
@@ -47,5 +58,6 @@ __all__ = [
     "MessageRole",
     "MockLLMProvider",
     "OllamaProvider",
+    "ProviderProvenance",
     "create_llm_provider",
 ]

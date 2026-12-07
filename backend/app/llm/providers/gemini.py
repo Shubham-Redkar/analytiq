@@ -211,6 +211,7 @@ class GeminiProvider(LLMProvider):
                 last_exception = LLMTimeoutError(
                     f"Gemini request timed out after {timeout_val:.1f}s.",
                     provider="gemini",
+                    fallback_eligible=True,
                 )
                 last_exception.__cause__ = exc
                 self._record_generation_failure("transient_error", last_exception.message)
@@ -239,6 +240,7 @@ class GeminiProvider(LLMProvider):
                 last_exception = LLMProviderUnavailableError(
                     f"Gemini network error: {type(exc).__name__}",
                     provider="gemini",
+                    fallback_eligible=True,
                 )
                 last_exception.__cause__ = exc
                 self._record_generation_failure("transient_error", last_exception.message)
@@ -281,6 +283,7 @@ class GeminiProvider(LLMProvider):
                 LLMAuthenticationError(
                     "Gemini authentication failed. Check server GEMINI_API_KEY configuration.",
                     provider="gemini",
+                    fallback_eligible=False,
                 ),
                 False,
                 None,
@@ -290,6 +293,7 @@ class GeminiProvider(LLMProvider):
                 LLMModelUnavailableError(
                     f"Gemini model '{target_model}' was not found or is unavailable.",
                     provider="gemini",
+                    fallback_eligible=True,
                 ),
                 False,
                 None,
@@ -298,10 +302,27 @@ class GeminiProvider(LLMProvider):
             is_daily_exhausted = any(
                 marker in msg_lower for marker in ("per day", "daily", "rpd", "requests_per_day")
             )
+            is_rpm = any(
+                marker in msg_lower for marker in ("per minute", "rpm", "requests_per_minute")
+            )
+            is_tpm = any(
+                marker in msg_lower for marker in ("tokens per minute", "tpm", "tokens_per_minute")
+            )
+            rate_limit_category = (
+                "rpd"
+                if is_daily_exhausted
+                else ("rpm" if is_rpm else ("tpm" if is_tpm else "unknown"))
+            )
             return (
                 LLMRateLimitError(
                     "Gemini rate limit or quota exceeded. Please retry shortly.",
                     provider="gemini",
+                    retry_after_seconds=retry_after,
+                    fallback_eligible=True,
+                    rate_limit_metadata={
+                        "daily_exhausted": is_daily_exhausted,
+                        "category": rate_limit_category,
+                    },
                 ),
                 not is_daily_exhausted,
                 retry_after if not is_daily_exhausted else None,
@@ -312,14 +333,16 @@ class GeminiProvider(LLMProvider):
                     LLMContextLimitExceededError(
                         "Gemini request exceeded model context/token limits.",
                         provider="gemini",
+                        fallback_eligible=False,
                     ),
                     False,
                     None,
                 )
             return (
                 LLMInvalidResponseError(
-                    f"Gemini rejected request (HTTP 400): {str(exc)[:160]}",
+                    "Gemini rejected request (HTTP 400).",
                     provider="gemini",
+                    fallback_eligible=False,
                 ),
                 False,
                 None,
@@ -329,6 +352,8 @@ class GeminiProvider(LLMProvider):
                 LLMProviderOverloadError(
                     f"Gemini service temporarily unavailable (HTTP {code}).",
                     provider="gemini",
+                    retry_after_seconds=retry_after,
+                    fallback_eligible=True,
                 ),
                 True,
                 retry_after,
@@ -337,6 +362,7 @@ class GeminiProvider(LLMProvider):
             LLMProviderUnavailableError(
                 f"Gemini API error (HTTP {code or 'unknown'}).",
                 provider="gemini",
+                fallback_eligible=True,
             ),
             False,
             None,
