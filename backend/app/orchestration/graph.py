@@ -26,6 +26,7 @@ from app.analysis.query_executor import (
 )
 from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings
+from app.llm.budgets import ProviderBudgetError
 from app.llm.contracts import LLMProvider
 from app.llm.exceptions import (
     LLMAuthenticationError,
@@ -341,6 +342,8 @@ def build_analytical_workflow_graph(
                 ),
                 "trace_events": tracer.get_events(),
             }
+        except ProviderBudgetError:
+            raise
         except Exception as e:
             duration_ms = (time.monotonic() - t0) * 1000
             logger.exception("Analytical planner failed: %s", e)

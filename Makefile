@@ -15,7 +15,7 @@ SHELL := /bin/bash
         dev-backend dev-frontend \
         db-up db-down db-status db-logs migrate migration \
         lint format format-check typecheck test test-backend test-frontend build check \
-        health ready clean
+        health ready llm-status budget-status clean
 
 # -----------------------------------------------------------------------------
 # Help & Setup
@@ -57,6 +57,7 @@ help:
 	@echo "    make health          Probe GET /api/v1/health (liveness)"
 	@echo "    make ready           Probe GET /api/v1/ready (readiness)"
 	@echo "    make llm-status      Probe GET /api/v1/analysis/status (LLM provider)"
+	@echo "    make budget-status   Inspect PostgreSQL global provider budget state"
 	@echo ""
 	@echo "  Analytical Engine & Evaluation (M3):"
 	@echo "    make test-analysis   Run deterministic analytical engine tests"
@@ -197,6 +198,10 @@ ready:
 ## llm-status: Query LLM provider diagnostic endpoint (GET /api/v1/analysis/status)
 llm-status:
 	@curl -i -sS --fail-with-body http://localhost:8000/api/v1/analysis/status
+
+## budget-status: Query PostgreSQL global provider budget state without invoking any LLM
+budget-status:
+	cd backend && uv run --locked python -m app.llm.budgets.diagnostics
 
 ## test-analysis: Run deterministic analytical engine tests via pytest
 test-analysis:

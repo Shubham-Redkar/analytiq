@@ -27,6 +27,7 @@ from app.analysis.query_executor import (
 )
 from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings, get_settings
+from app.llm.budgets import ProviderBudgetError
 from app.llm.contracts import LLMProvider
 from app.llm.exceptions import LLMError
 from app.llm.routing import (
@@ -55,7 +56,7 @@ class AnalysisService:
         self.llm_provider: LLMProvider = (
             llm_provider
             if isinstance(llm_provider, (FailoverLLMRouter, DispatchGuardLLMProvider))
-            else DispatchGuardLLMProvider(llm_provider)
+            else DispatchGuardLLMProvider(llm_provider, provider_name=self.settings.llm_provider)
         )
 
         self.planner = AnalyticalPlanner(
@@ -91,6 +92,10 @@ class AnalysisService:
         *,
         request_id: str | None = None,
         on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        user_id: uuid.UUID | None = None,
+        user_quota_reservation_id: uuid.UUID | None = None,
+        budget_service: Any | None = None,
+        budget_session_factory: Any | None = None,
     ) -> AnalyticalQueryResult:
         """Execute complete analytical query workflow."""
         start_time = time.perf_counter()
@@ -108,6 +113,11 @@ class AnalysisService:
                     0.0, remaining_timeout - (time.perf_counter() - start_time)
                 ),
                 on_before_dispatch=on_before_dispatch,
+                user_id=user_id,
+                user_quota_reservation_id=user_quota_reservation_id,
+                budget_service=budget_service,
+                budget_session_factory=budget_session_factory,
+                budget_settings=self.settings,
             )
             with routing_context_scope(routing_ctx):
                 return await self._run_analysis_internal(
@@ -161,6 +171,8 @@ class AnalysisService:
         plan_meta: dict[str, Any] = {}
         try:
             plan, plan_meta = await self.planner.plan(trimmed_question, context)
+        except ProviderBudgetError:
+            raise
         except LLMError as le:
             return AnalyticalQueryResult(
                 request_id=request_id,

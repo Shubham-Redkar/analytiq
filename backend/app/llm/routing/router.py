@@ -5,7 +5,14 @@ import logging
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
 
+from app.llm.budgets.contracts import (
+    ProviderBudgetError,
+    ProviderBudgetExhaustedError,
+    ProviderBudgetUnavailableError,
+    ProviderRequestTooLargeError,
+)
 from app.llm.contracts import LLMHealthStatus, LLMProvider, LLMRequest, LLMResponse
 from app.llm.exceptions import (
     LLMProviderUnavailableError,
@@ -82,6 +89,7 @@ class FailoverLLMRouter(LLMProvider):
 
         # Workflow affinity: once switched to fallback, stay on fallback for this workflow.
         use_primary = ctx.preferred_provider != self.fallback_name
+        primary_budget_exc: ProviderBudgetError | None = None
 
         if use_primary:
             allowed, is_probe, gen, snap = await self.primary_breaker.acquire_permission()
@@ -92,42 +100,136 @@ class FailoverLLMRouter(LLMProvider):
                 ctx.preferred_provider = self.fallback_name
                 await self._emit_failover_event(ctx)
             else:
-                op_attempts += 1
                 primary_req = replace(
                     request,
                     model=self.primary_model,
                     timeout_seconds=min(req_timeout, remaining),
                 )
-                try:
-                    await ctx.notify_before_dispatch()
-                    resp = await self._execute_single_attempt(
-                        provider=self.primary,
-                        provider_name=self.primary_name,
-                        model_name=self.primary_model,
-                        request=primary_req,
-                        ctx=ctx,
-                        op_id=op_id,
-                    )
-                    await self.primary_breaker.record_success(gen, is_probe)
-                    return resp
-                except asyncio.CancelledError:
-                    await self.primary_breaker.release_probe(gen)
-                    raise
-                except Exception as exc:
-                    await self.primary_breaker.record_failure(gen, is_probe, exc)
-                    if not is_fallback_eligible(exc):
+                primary_attempt_id = new_attempt_id()
+                primary_budget_res: Any | None = None
+                can_dispatch_primary = True
+                if ctx.budget_service is not None and ctx.budget_session_factory is not None:
+                    try:
+                        primary_budget_res = await ctx.budget_service.reserve_attempt(
+                            ctx.budget_session_factory,
+                            provider_name=self.primary_name,
+                            model_name=self.primary_model,
+                            request=primary_req,
+                            workflow_request_id=ctx.request_id,
+                            operation_id=op_id,
+                            attempt_id=primary_attempt_id,
+                            attempt_number=ctx.next_attempt_sequence(),
+                            stage=ctx.stage,
+                            settings=ctx.budget_settings,
+                        )
+                    except (ProviderBudgetExhaustedError, ProviderRequestTooLargeError) as bexc:
+                        if is_probe:
+                            await self.primary_breaker.release_probe(gen)
+                        primary_budget_exc = bexc
+                        can_dispatch_primary = False
+                        ctx.budget_denials.append(
+                            {
+                                "provider": self.primary_name,
+                                "code": getattr(bexc, "code", "PROVIDER_BUDGET_EXHAUSTED"),
+                                "stage": ctx.stage,
+                            }
+                        )
+                        ctx.failover_occurred = True
+                        ctx.fallback_reason = (
+                            "primary_request_too_large"
+                            if isinstance(bexc, ProviderRequestTooLargeError)
+                            else "primary_budget_exhausted"
+                        )
+                        ctx.preferred_provider = self.fallback_name
+                        await self._emit_failover_event(ctx, reason_category="budget_exhausted")
+                    except ProviderBudgetUnavailableError:
+                        if is_probe:
+                            await self.primary_breaker.release_probe(gen)
                         raise
-                    if op_attempts >= ctx.max_attempts_per_operation:
+
+                if can_dispatch_primary:
+                    try:
+                        await ctx.authorize_and_charge_dispatch(
+                            provider_reservation=primary_budget_res
+                        )
+                    except BaseException:
+                        if is_probe:
+                            await self.primary_breaker.release_probe(gen)
+                        if (
+                            ctx.budget_service is not None
+                            and ctx.budget_session_factory is not None
+                        ):
+                            await ctx.budget_service.release_reservation_if_unspent(
+                                ctx.budget_session_factory,
+                                reservation=primary_budget_res,
+                                reason="dispatch_blocked",
+                            )
                         raise
-                    if len(ctx.attempts) >= ctx.max_workflow_attempts:
+
+                    op_attempts += 1
+                    try:
+                        resp = await self._execute_single_attempt(
+                            provider=self.primary,
+                            provider_name=self.primary_name,
+                            model_name=self.primary_model,
+                            request=primary_req,
+                            ctx=ctx,
+                            op_id=op_id,
+                            attempt_id=primary_attempt_id,
+                        )
+                        await self.primary_breaker.record_success(gen, is_probe)
+                        if (
+                            ctx.budget_service is not None
+                            and ctx.budget_session_factory is not None
+                        ):
+                            await ctx.budget_service.reconcile_attempt(
+                                ctx.budget_session_factory,
+                                reservation=primary_budget_res,
+                                outcome="success",
+                                response=resp,
+                                settings=ctx.budget_settings,
+                            )
+                        return resp
+                    except asyncio.CancelledError:
+                        await self.primary_breaker.release_probe(gen)
+                        if (
+                            ctx.budget_service is not None
+                            and ctx.budget_session_factory is not None
+                        ):
+                            await ctx.budget_service.reconcile_attempt(
+                                ctx.budget_session_factory,
+                                reservation=primary_budget_res,
+                                outcome="cancelled",
+                                error_category="cancelled",
+                                settings=ctx.budget_settings,
+                            )
                         raise
-                    rem_after = ctx.remaining_seconds(req_timeout)
-                    if rem_after <= 1.0:
-                        raise
-                    ctx.failover_occurred = True
-                    ctx.fallback_reason = sanitize_failover_reason(exc)
-                    ctx.preferred_provider = self.fallback_name
-                    await self._emit_failover_event(ctx)
+                    except Exception as exc:
+                        await self.primary_breaker.record_failure(gen, is_probe, exc)
+                        if (
+                            ctx.budget_service is not None
+                            and ctx.budget_session_factory is not None
+                        ):
+                            await ctx.budget_service.reconcile_attempt(
+                                ctx.budget_session_factory,
+                                reservation=primary_budget_res,
+                                outcome="failed",
+                                error_category=classify_error_category(exc),
+                                settings=ctx.budget_settings,
+                            )
+                        if not is_fallback_eligible(exc):
+                            raise
+                        if op_attempts >= ctx.max_attempts_per_operation:
+                            raise
+                        if len(ctx.attempts) >= ctx.max_workflow_attempts:
+                            raise
+                        rem_after = ctx.remaining_seconds(req_timeout)
+                        if rem_after <= 1.0:
+                            raise
+                        ctx.failover_occurred = True
+                        ctx.fallback_reason = sanitize_failover_reason(exc)
+                        ctx.preferred_provider = self.fallback_name
+                        await self._emit_failover_event(ctx)
 
         # Dispatch to fallback provider (no cyclic return to primary).
         if len(ctx.attempts) >= ctx.max_workflow_attempts:
@@ -148,6 +250,8 @@ class FailoverLLMRouter(LLMProvider):
         fb_allowed, fb_probe, fb_gen, _ = await self.fallback_breaker.acquire_permission()
         if not fb_allowed:
             ctx.circuit_bypasses += 1
+            if primary_budget_exc is not None:
+                raise primary_budget_exc
             raise LLMProviderUnavailableError(
                 "All configured AI providers are temporarily unavailable.",
                 provider=self.fallback_name,
@@ -159,8 +263,73 @@ class FailoverLLMRouter(LLMProvider):
             model=self.fallback_model,
             timeout_seconds=min(req_timeout, rem_fb),
         )
+        fb_attempt_id = new_attempt_id()
+        fb_budget_res: Any | None = None
+        if ctx.budget_service is not None and ctx.budget_session_factory is not None:
+            try:
+                fb_budget_res = await ctx.budget_service.reserve_attempt(
+                    ctx.budget_session_factory,
+                    provider_name=self.fallback_name,
+                    model_name=self.fallback_model,
+                    request=fb_req,
+                    workflow_request_id=ctx.request_id,
+                    operation_id=op_id,
+                    attempt_id=fb_attempt_id,
+                    attempt_number=ctx.next_attempt_sequence(),
+                    stage=ctx.stage,
+                    settings=ctx.budget_settings,
+                )
+            except (ProviderBudgetExhaustedError, ProviderRequestTooLargeError) as fb_bexc:
+                if fb_probe:
+                    await self.fallback_breaker.release_probe(fb_gen)
+                ctx.budget_denials.append(
+                    {
+                        "provider": self.fallback_name,
+                        "code": getattr(fb_bexc, "code", "PROVIDER_BUDGET_EXHAUSTED"),
+                        "stage": ctx.stage,
+                    }
+                )
+                if isinstance(primary_budget_exc, ProviderBudgetExhaustedError) and isinstance(
+                    fb_bexc, ProviderBudgetExhaustedError
+                ):
+                    candidates = [
+                        t for t in (primary_budget_exc.retry_at, fb_bexc.retry_at) if t is not None
+                    ]
+                    secs = [
+                        s
+                        for s in (
+                            primary_budget_exc.retry_after_seconds,
+                            fb_bexc.retry_after_seconds,
+                        )
+                        if s is not None
+                    ]
+                    raise ProviderBudgetExhaustedError(
+                        provider=self.fallback_name,
+                        scope_key=fb_bexc.scope_key,
+                        limiting_dimensions=fb_bexc.limiting_dimensions,
+                        retry_at=min(candidates) if candidates else None,
+                        retry_after_seconds=min(secs) if secs else None,
+                    ) from fb_bexc
+                raise
+            except ProviderBudgetUnavailableError:
+                if fb_probe:
+                    await self.fallback_breaker.release_probe(fb_gen)
+                raise
+
         try:
-            await ctx.notify_before_dispatch()
+            await ctx.authorize_and_charge_dispatch(provider_reservation=fb_budget_res)
+        except BaseException:
+            if fb_probe:
+                await self.fallback_breaker.release_probe(fb_gen)
+            if ctx.budget_service is not None and ctx.budget_session_factory is not None:
+                await ctx.budget_service.release_reservation_if_unspent(
+                    ctx.budget_session_factory,
+                    reservation=fb_budget_res,
+                    reason="dispatch_blocked",
+                )
+            raise
+
+        try:
             resp = await self._execute_single_attempt(
                 provider=self.fallback,
                 provider_name=self.fallback_name,
@@ -168,8 +337,17 @@ class FailoverLLMRouter(LLMProvider):
                 request=fb_req,
                 ctx=ctx,
                 op_id=op_id,
+                attempt_id=fb_attempt_id,
             )
             await self.fallback_breaker.record_success(fb_gen, fb_probe)
+            if ctx.budget_service is not None and ctx.budget_session_factory is not None:
+                await ctx.budget_service.reconcile_attempt(
+                    ctx.budget_session_factory,
+                    reservation=fb_budget_res,
+                    outcome="success",
+                    response=resp,
+                    settings=ctx.budget_settings,
+                )
             ctx.preferred_provider = self.fallback_name
             meta = dict(resp.metadata)
             meta["failover_occurred"] = ctx.failover_occurred
@@ -180,9 +358,25 @@ class FailoverLLMRouter(LLMProvider):
             return replace(resp, metadata=meta)
         except asyncio.CancelledError:
             await self.fallback_breaker.release_probe(fb_gen)
+            if ctx.budget_service is not None and ctx.budget_session_factory is not None:
+                await ctx.budget_service.reconcile_attempt(
+                    ctx.budget_session_factory,
+                    reservation=fb_budget_res,
+                    outcome="cancelled",
+                    error_category="cancelled",
+                    settings=ctx.budget_settings,
+                )
             raise
         except Exception as fb_exc:
             await self.fallback_breaker.record_failure(fb_gen, fb_probe, fb_exc)
+            if ctx.budget_service is not None and ctx.budget_session_factory is not None:
+                await ctx.budget_service.reconcile_attempt(
+                    ctx.budget_session_factory,
+                    reservation=fb_budget_res,
+                    outcome="failed",
+                    error_category=classify_error_category(fb_exc),
+                    settings=ctx.budget_settings,
+                )
             raise
 
     async def _execute_single_attempt(
@@ -194,9 +388,10 @@ class FailoverLLMRouter(LLMProvider):
         request: LLMRequest,
         ctx: RoutingContext,
         op_id: str,
+        attempt_id: str | None = None,
     ) -> LLMResponse:
         seq = ctx.next_attempt_sequence()
-        att_id = new_attempt_id()
+        att_id = attempt_id or new_attempt_id()
         started_at = datetime.now(UTC)
         t0 = time.perf_counter()
         try:
@@ -279,7 +474,12 @@ class FailoverLLMRouter(LLMProvider):
             )
             raise
 
-    async def _emit_failover_event(self, ctx: RoutingContext) -> None:
+    async def _emit_failover_event(
+        self,
+        ctx: RoutingContext,
+        *,
+        reason_category: str = "provider_unavailable",
+    ) -> None:
         cb = ctx.on_failover_event
         if cb is None:
             return
@@ -287,11 +487,15 @@ class FailoverLLMRouter(LLMProvider):
             "stage": "routing",
             "stage_name": "Switching to backup AI provider",
             "message": (
-                "The primary AI provider is temporarily unavailable. "
+                "The primary AI provider reached its local capacity limit. "
+                "Continuing with the backup provider."
+                if reason_category == "budget_exhausted"
+                else "The primary AI provider is temporarily unavailable. "
                 "Continuing with the backup provider."
             ),
             "fallback_provider": self.fallback_name,
             "fallback_reason": ctx.fallback_reason,
+            "reason_category": reason_category,
         }
         try:
             res = cb(payload)

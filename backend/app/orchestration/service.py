@@ -15,6 +15,7 @@ from app.analysis.planner import AnalyticalPlanner
 from app.analysis.query_executor import RestrictedQueryExecutor
 from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings, get_settings
+from app.llm.budgets import ProviderBudgetError
 from app.llm.contracts import LLMProvider
 from app.llm.routing import (
     DispatchGuardLLMProvider,
@@ -57,7 +58,7 @@ class OrchestrationService:
         self.llm_provider: LLMProvider = (
             llm_provider
             if isinstance(llm_provider, (FailoverLLMRouter, DispatchGuardLLMProvider))
-            else DispatchGuardLLMProvider(llm_provider)
+            else DispatchGuardLLMProvider(llm_provider, provider_name=self.settings.llm_provider)
         )
 
         # Sub-agents and deterministic tools
@@ -117,6 +118,9 @@ class OrchestrationService:
         conversation_context: str | None = None,
         on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
         on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        user_quota_reservation_id: uuid.UUID | None = None,
+        budget_service: Any | None = None,
+        budget_session_factory: Any | None = None,
     ) -> OrchestrationResult:
         """Run the end-to-end multi-agent LangGraph workflow."""
         async with self.admission.acquire_ticket(
@@ -131,6 +135,9 @@ class OrchestrationService:
                 conversation_context=conversation_context,
                 on_failover_event=on_failover_event,
                 on_before_dispatch=on_before_dispatch,
+                user_quota_reservation_id=user_quota_reservation_id,
+                budget_service=budget_service,
+                budget_session_factory=budget_session_factory,
             )
 
     async def _execute_workflow_internal(
@@ -143,6 +150,9 @@ class OrchestrationService:
         conversation_context: str | None = None,
         on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
         on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        user_quota_reservation_id: uuid.UUID | None = None,
+        budget_service: Any | None = None,
+        budget_session_factory: Any | None = None,
     ) -> OrchestrationResult:
         """Internal workflow execution within admission ticket."""
         req_id = request_id or str(uuid.uuid4())
@@ -215,6 +225,11 @@ class OrchestrationService:
             remaining_deadline_fn=lambda: budget.remaining_seconds,
             on_failover_event=on_failover_event,
             on_before_dispatch=on_before_dispatch,
+            user_id=user_id,
+            user_quota_reservation_id=user_quota_reservation_id,
+            budget_service=budget_service,
+            budget_session_factory=budget_session_factory,
+            budget_settings=self.settings,
         )
 
         # 4. Execute graph asynchronously with deadline guard
@@ -241,7 +256,7 @@ class OrchestrationService:
                 trace_events=tracer.get_events(),
                 total_duration_ms=round((time.monotonic() - start_time) * 1000, 2),
             )
-        except QuotaServiceError:
+        except (QuotaServiceError, ProviderBudgetError):
             raise
         except Exception as e:
             logger.exception("Unexpected LangGraph execution error: %s", e)

@@ -81,6 +81,11 @@ class RoutingContext:
         max_workflow_attempts: int = 8,
         on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
         on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
+        user_id: uuid.UUID | None = None,
+        user_quota_reservation_id: uuid.UUID | None = None,
+        budget_service: Any | None = None,
+        budget_session_factory: Any | None = None,
+        budget_settings: Any | None = None,
     ) -> None:
         self.request_id = request_id
         self.workflow_id = workflow_id or request_id
@@ -91,9 +96,15 @@ class RoutingContext:
         self.max_workflow_attempts = max_workflow_attempts
         self.on_failover_event = on_failover_event
         self.on_before_dispatch = on_before_dispatch
+        self.user_id = user_id
+        self.user_quota_reservation_id = user_quota_reservation_id
+        self.budget_service = budget_service
+        self.budget_session_factory = budget_session_factory
+        self.budget_settings = budget_settings
         self.dispatch_charged: bool = False
         self._dispatch_lock = asyncio.Lock()
         self.attempts: list[ProviderAttemptRecord] = []
+        self.budget_denials: list[dict[str, Any]] = []
         self.logical_calls: int = 0
         self.circuit_bypasses: int = 0
         self.failover_occurred: bool = False
@@ -116,14 +127,34 @@ class RoutingContext:
 
     async def notify_before_dispatch(self) -> None:
         """Invoke first-dispatch quota charge callback at most once per workflow."""
-        if self.dispatch_charged:
-            return
+        await self.authorize_and_charge_dispatch(provider_reservation=None)
+
+    async def authorize_and_charge_dispatch(
+        self,
+        *,
+        provider_reservation: Any | None,
+    ) -> None:
+        """Coordinate global provider dispatch authorization and first-dispatch user charge."""
         async with self._dispatch_lock:
-            if self.dispatch_charged:
-                return
-            if self.on_before_dispatch is not None:
-                await self.on_before_dispatch()
-            self.dispatch_charged = True
+            needs_user_charge = not self.dispatch_charged
+            if self.budget_service is not None and self.budget_session_factory is not None:
+                if provider_reservation is not None or (
+                    needs_user_charge and self.user_quota_reservation_id is not None
+                ):
+                    await self.budget_service.authorize_dispatch_and_charge_user(
+                        self.budget_session_factory,
+                        provider_reservation=provider_reservation,
+                        user_id=self.user_id,
+                        user_quota_reservation_id=(
+                            self.user_quota_reservation_id if needs_user_charge else None
+                        ),
+                    )
+                    self.dispatch_charged = True
+                    return
+            if needs_user_charge:
+                if self.on_before_dispatch is not None:
+                    await self.on_before_dispatch()
+                self.dispatch_charged = True
 
     def build_provenance(
         self,

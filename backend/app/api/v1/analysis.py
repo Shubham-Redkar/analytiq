@@ -14,6 +14,11 @@ from app.analysis.admission import AnalyticalOverloadError
 from app.analysis.service import AnalysisService
 from app.api.deps import CurrentUser, DatabaseSession
 from app.core.config import Settings, get_settings
+from app.llm.budgets import (
+    ProviderBudgetError,
+    ProviderBudgetExhaustedError,
+    provider_budget_service,
+)
 from app.llm.contracts import LLMProvider
 from app.llm.factory import create_llm_provider
 from app.orchestration.contracts import OrchestrationResult
@@ -24,6 +29,7 @@ from app.schemas.analysis import (
     AnalysisStatusResponse,
     WorkflowAnalysisResponse,
 )
+from app.schemas.provider_budget import SharedCapacityErrorDetail
 from app.schemas.quota import QuotaStatusResponse
 from app.schemas.stream import CancellationResponse, StreamProgressEvent
 from app.services.cancellation_registry import cancellation_registry
@@ -91,25 +97,197 @@ def get_orchestration_service(
     summary="Check analytical capability and LLM provider connectivity status",
 )
 async def check_analysis_status(
+    db: DatabaseSession,
     llm_provider: LLMProvider = Depends(get_llm_provider),  # noqa: B008
     settings: Settings = Depends(get_settings),  # noqa: B008
 ) -> AnalysisStatusResponse:
-    """Lightweight diagnostic probe verifying LLM provider availability."""
+    """Lightweight diagnostic probe verifying LLM provider connectivity and local capacity."""
     health = await llm_provider.health_check()
-    meta = health.metadata or {}
+    meta = dict(health.metadata or {})
+    routing_mode = str(meta.get("routing_mode", "single"))
+    availability = meta.get("availability")
+    overall_available = health.available
+    overall_status = health.status
+    overall_error = health.error
+    primary_meta = dict(meta["primary"]) if isinstance(meta.get("primary"), dict) else None
+    fallback_meta = dict(meta["fallback"]) if isinstance(meta.get("fallback"), dict) else None
+
+    if settings.llm_global_budget_enabled:
+        try:
+            if routing_mode == "automatic" and primary_meta and fallback_meta:
+                p_diag = await provider_budget_service.get_diagnostics(
+                    db,
+                    provider_name=str(primary_meta.get("provider", health.provider)),
+                    model_name=str(primary_meta.get("model", health.model)),
+                    settings=settings,
+                )
+                f_diag = await provider_budget_service.get_diagnostics(
+                    db,
+                    provider_name=str(fallback_meta.get("provider", "")),
+                    model_name=str(fallback_meta.get("model", "")),
+                    settings=settings,
+                )
+                primary_meta["budget_available"] = p_diag.available
+                primary_meta["budget_verification_status"] = p_diag.verification_status
+                fallback_meta["budget_available"] = f_diag.available
+                fallback_meta["budget_verification_status"] = f_diag.verification_status
+
+                p_usable = (
+                    bool(primary_meta.get("available"))
+                    and primary_meta.get("circuit_state") != "open"
+                    and p_diag.available
+                )
+                f_usable = (
+                    bool(fallback_meta.get("available"))
+                    and fallback_meta.get("circuit_state") != "open"
+                    and f_diag.available
+                )
+                if p_usable:
+                    availability = "available"
+                    overall_available = True
+                    overall_status = "ready"
+                    overall_error = None
+                elif f_usable:
+                    availability = "degraded"
+                    overall_available = True
+                    overall_status = "degraded"
+                    overall_error = None
+                elif (bool(primary_meta.get("available")) and not p_diag.available) or (
+                    bool(fallback_meta.get("available")) and not f_diag.available
+                ):
+                    availability = "capacity_limited"
+                    overall_available = False
+                    overall_status = "capacity_limited"
+                    overall_error = (
+                        "Shared AI analysis capacity is temporarily limited. "
+                        "Please try again later."
+                    )
+            elif health.provider in ("gemini", "groq"):
+                diag = await provider_budget_service.get_diagnostics(
+                    db,
+                    provider_name=health.provider,
+                    model_name=health.model,
+                    settings=settings,
+                )
+                if health.available and not diag.available:
+                    availability = "capacity_limited"
+                    overall_available = False
+                    overall_status = "capacity_limited"
+                    overall_error = (
+                        "Shared AI analysis capacity is temporarily limited. "
+                        "Please try again later."
+                    )
+        except Exception:
+            logger.debug("Provider budget status probe skipped due to DB error", exc_info=True)
+
     return AnalysisStatusResponse(
-        analysis_available=health.available,
+        analysis_available=overall_available,
         provider=health.provider,
         model=health.model,
         processing_mode="cloud" if health.provider in ("gemini", "groq") else "local",
-        status=health.status,
-        error=health.error,
+        status=overall_status,
+        error=overall_error,
         timestamp=health.timestamp,
-        routing_mode=str(meta.get("routing_mode", "single")),
-        availability=meta.get("availability"),
-        primary=meta.get("primary"),
-        fallback=meta.get("fallback"),
+        routing_mode=routing_mode,
+        availability=availability,
+        primary=primary_meta,
+        fallback=fallback_meta,
     )
+
+
+def _raise_capacity_http_exception(
+    exc: ProviderBudgetError,
+    *,
+    user_quota_charged: bool,
+) -> NoReturn:
+    """Translate ProviderBudgetError into a sanitized HTTP 503 capacity error."""
+    retry_at = getattr(exc, "retry_at", None)
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    headers: dict[str, str] | None = None
+    if isinstance(retry_after, int) and retry_after > 0:
+        headers = {"Retry-After": str(retry_after)}
+    detail_model = SharedCapacityErrorDetail(
+        code="AI_CAPACITY_UNAVAILABLE",
+        message="AI analysis capacity is temporarily unavailable. Please try again later.",
+        retry_at=retry_at,
+        user_quota_charged=user_quota_charged,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=detail_model.model_dump(mode="json"),
+        headers=headers,
+    ) from exc
+
+
+async def _check_prestream_shared_capacity(
+    db: DatabaseSession,
+    *,
+    llm_provider: LLMProvider,
+    settings: Settings,
+) -> ProviderBudgetExhaustedError | None:
+    """Return a capacity error pre-stream when all active cloud provider budgets are exhausted."""
+    if not settings.llm_global_budget_enabled:
+        return None
+    try:
+        health = await llm_provider.health_check()
+        meta = health.metadata or {}
+        if meta.get("routing_mode") == "automatic":
+            p_meta = meta.get("primary") or {}
+            f_meta = meta.get("fallback") or {}
+            p_diag = await provider_budget_service.get_diagnostics(
+                db,
+                provider_name=str(p_meta.get("provider", health.provider)),
+                model_name=str(p_meta.get("model", health.model)),
+                settings=settings,
+            )
+            f_diag = await provider_budget_service.get_diagnostics(
+                db,
+                provider_name=str(f_meta.get("provider", settings.llm_fallback_provider)),
+                model_name=str(f_meta.get("model", settings.llm_fallback_model)),
+                settings=settings,
+            )
+            if not p_diag.available and not f_diag.available:
+                candidates = [
+                    dt
+                    for dt in (p_diag.estimated_recovery_at, f_diag.estimated_recovery_at)
+                    if dt is not None
+                ]
+                retry_at = min(candidates) if candidates else None
+                retry_after = (
+                    max(1, int((retry_at - p_diag.server_time).total_seconds()))
+                    if retry_at is not None
+                    else None
+                )
+                return ProviderBudgetExhaustedError(
+                    provider=f_diag.provider,
+                    scope_key=f_diag.scope_key,
+                    limiting_dimensions=f_diag.limiting_dimensions,
+                    retry_at=retry_at,
+                    retry_after_seconds=retry_after,
+                )
+        elif health.provider in ("gemini", "groq"):
+            diag = await provider_budget_service.get_diagnostics(
+                db,
+                provider_name=health.provider,
+                model_name=health.model,
+                settings=settings,
+            )
+            if not diag.available:
+                retry_after = (
+                    max(1, int((diag.estimated_recovery_at - diag.server_time).total_seconds()))
+                    if diag.estimated_recovery_at is not None
+                    else None
+                )
+                return ProviderBudgetExhaustedError(
+                    provider=diag.provider,
+                    scope_key=diag.scope_key,
+                    limiting_dimensions=diag.limiting_dimensions,
+                    retry_at=diag.estimated_recovery_at,
+                    retry_after_seconds=retry_after,
+                )
+    except Exception:
+        logger.debug("Prestream shared capacity check failed softly", exc_info=True)
+    return None
 
 
 def _raise_quota_http_exception(exc: QuotaServiceError) -> NoReturn:
@@ -328,6 +506,10 @@ async def execute_dataset_query(
             question=payload.question,
             request_id=decision.request_id,
             on_before_dispatch=_charge_on_dispatch if reservation_id is not None else None,
+            user_id=current_user.id,
+            user_quota_reservation_id=reservation_id,
+            budget_service=provider_budget_service,
+            budget_session_factory=session_factory,
         )
     except AnalyticalOverloadError as oe:
         if reservation_id is not None:
@@ -343,6 +525,18 @@ async def execute_dataset_query(
             detail=oe.message,
             headers={"Retry-After": str(oe.retry_after)},
         ) from oe
+    except ProviderBudgetError as pbe:
+        user_charged = False
+        if reservation_id is not None:
+            released = await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="provider_budget_denied",
+                workflow_status="failed",
+            )
+            user_charged = not released
+        _raise_capacity_http_exception(pbe, user_quota_charged=user_charged)
     except QuotaServiceError as qse:
         if reservation_id is not None:
             await quota_service.release_reservation_if_unspent(
@@ -480,7 +674,11 @@ async def execute_dataset_workflow_analysis(
             user_id=current_user.id,
             request_id=decision.request_id,
             conversation_context=conv_context,
+            on_failover_event=None,
             on_before_dispatch=_charge_on_dispatch if reservation_id is not None else None,
+            user_quota_reservation_id=reservation_id,
+            budget_service=provider_budget_service,
+            budget_session_factory=session_factory,
         )
     except AnalyticalOverloadError as oe:
         if reservation_id is not None:
@@ -496,6 +694,18 @@ async def execute_dataset_workflow_analysis(
             detail=oe.message,
             headers={"Retry-After": str(oe.retry_after)},
         ) from oe
+    except ProviderBudgetError as pbe:
+        user_charged = False
+        if reservation_id is not None:
+            released = await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="provider_budget_denied",
+                workflow_status="failed",
+            )
+            user_charged = not released
+        _raise_capacity_http_exception(pbe, user_quota_charged=user_charged)
     except QuotaServiceError as qse:
         if reservation_id is not None:
             await quota_service.release_reservation_if_unspent(
@@ -563,6 +773,7 @@ async def execute_dataset_workflow_stream(
     x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
     settings: Settings = Depends(get_settings),  # noqa: B008
     orchestration_service: OrchestrationService = Depends(get_orchestration_service),  # noqa: B008
+    llm_provider: LLMProvider = Depends(get_llm_provider),  # noqa: B008
 ) -> StreamingResponse:
     """Stream real-time workflow progress stages via Server-Sent Events (SSE)."""
     dataset = await dataset_service.get_dataset(
@@ -665,6 +876,23 @@ async def execute_dataset_workflow_stream(
     request_id = decision.request_id
     reservation_id = decision.reservation_id
     session_factory = make_session_factory_from_db(db)
+
+    if decision.action != "deterministic_preflight":
+        pre_cap_err = await _check_prestream_shared_capacity(
+            db,
+            llm_provider=llm_provider,
+            settings=settings,
+        )
+        if pre_cap_err is not None:
+            if reservation_id is not None:
+                await quota_service.release_reservation_if_unspent(
+                    session_factory,
+                    user_id=current_user.id,
+                    reservation_id=reservation_id,
+                    reason="provider_budget_denied",
+                    workflow_status="failed",
+                )
+            _raise_capacity_http_exception(pre_cap_err, user_quota_charged=False)
     start_time = time.monotonic()
     cancel_event = await cancellation_registry.register(
         request_id=request_id,
@@ -691,6 +919,7 @@ async def execute_dataset_workflow_stream(
             )
 
     async def event_generator() -> AsyncGenerator[str, None]:
+        active_reservation_id = reservation_id
         seq = 1
         workflow_task: asyncio.Task[OrchestrationResult] | None = None
         terminal_wf_status = "failed"
@@ -746,7 +975,12 @@ async def execute_dataset_workflow_stream(
                     request_id=request_id,
                     conversation_context=conv_context,
                     on_failover_event=failover_queue.put_nowait,
-                    on_before_dispatch=_charge_on_dispatch if reservation_id is not None else None,
+                    on_before_dispatch=(
+                        _charge_on_dispatch if active_reservation_id is not None else None
+                    ),
+                    user_quota_reservation_id=active_reservation_id,
+                    budget_service=provider_budget_service,
+                    budget_session_factory=session_factory,
                 )
             )
 
@@ -876,6 +1110,37 @@ async def execute_dataset_workflow_stream(
                 payload={"detail": oe.message, "retry_after": oe.retry_after},
             )
             yield f"data: {err_evt.model_dump_json()}\n\n"
+        except ProviderBudgetError as pbe:
+            terminal_wf_status = "failed"
+            release_reason = "provider_budget_denied"
+            user_charged = False
+            if active_reservation_id is not None:
+                released = await quota_service.release_reservation_if_unspent(
+                    session_factory,
+                    user_id=current_user.id,
+                    reservation_id=active_reservation_id,
+                    reason=release_reason,
+                    workflow_status=terminal_wf_status,
+                )
+                user_charged = not released
+                active_reservation_id = None
+            retry_at_val = getattr(pbe, "retry_at", None)
+            err_evt = StreamProgressEvent(
+                request_id=request_id,
+                seq=seq,
+                event_type="error",
+                status="capacity_limited",
+                elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
+                payload={
+                    "code": "AI_CAPACITY_UNAVAILABLE",
+                    "detail": (
+                        "AI analysis capacity is temporarily unavailable. Please try again later."
+                    ),
+                    "retry_at": retry_at_val.isoformat() if retry_at_val else None,
+                    "user_quota_charged": user_charged,
+                },
+            )
+            yield f"data: {err_evt.model_dump_json()}\n\n"
         except QuotaServiceError as qse:
             terminal_wf_status = "failed"
             release_reason = "quota_dispatch_blocked"
@@ -907,11 +1172,11 @@ async def execute_dataset_workflow_stream(
                     await workflow_task
                 except (asyncio.CancelledError, Exception) as cleanup_exc:
                     logger.debug("Cleaned up cancelled workflow task: %s", cleanup_exc)
-            if reservation_id is not None:
+            if active_reservation_id is not None:
                 released = await quota_service.release_reservation_if_unspent(
                     session_factory,
                     user_id=current_user.id,
-                    reservation_id=reservation_id,
+                    reservation_id=active_reservation_id,
                     reason=release_reason,
                     workflow_status=terminal_wf_status,
                 )
@@ -919,7 +1184,7 @@ async def execute_dataset_workflow_stream(
                     await quota_service.mark_workflow_finished(
                         session_factory,
                         user_id=current_user.id,
-                        reservation_id=reservation_id,
+                        reservation_id=active_reservation_id,
                         workflow_status=terminal_wf_status,
                         session_id=session.id,
                     )
