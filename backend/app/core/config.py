@@ -9,6 +9,7 @@ import json
 import logging
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -292,6 +293,82 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
+    # Persistent Global Provider Budgets (M8.3.4)
+    # ------------------------------------------------------------------
+    llm_global_budget_enabled: bool = Field(
+        default=True,
+        description="Enable persistent PostgreSQL global provider request/token budgets.",
+    )
+    llm_budget_reservation_ttl_seconds: int = Field(
+        default=30,
+        ge=5,
+        le=300,
+        description="Short-lived lifetime of an undispatched global provider budget reservation.",
+    )
+    llm_budget_retention_seconds: int = Field(
+        default=604800,
+        ge=86400,
+        le=7776000,
+        description="Retention horizon for terminal global provider usage ledger records.",
+    )
+    llm_budget_safety_margin_ratio: float = Field(
+        default=1.15,
+        ge=1.0,
+        le=2.0,
+        description="Conservative safety multiplier applied to pre-dispatch input token estimates.",
+    )
+    groq_budget_scope_key: str = Field(
+        default="groq:default_org",
+        description="Non-secret shared quota pool key for Groq organization ceilings.",
+    )
+    groq_budget_account_rpm: int = Field(default=30, ge=1)
+    groq_budget_account_rpd: int = Field(default=1000, ge=1)
+    groq_budget_account_tpm: int = Field(default=8000, ge=1)
+    groq_budget_account_tpd: int = Field(default=200000, ge=1)
+    groq_budget_rpm: int | None = Field(default=24, ge=1)
+    groq_budget_rpd: int | None = Field(default=800, ge=1)
+    groq_budget_tpm: int | None = Field(default=6400, ge=1)
+    groq_budget_tpd: int | None = Field(default=160000, ge=1)
+
+    gemini_budget_scope_key: str = Field(
+        default="gemini:default_project",
+        description="Non-secret shared quota pool key for Gemini Google Cloud project ceilings.",
+    )
+    gemini_budget_account_rpm: int | None = Field(default=None, ge=1)
+    gemini_budget_account_rpd: int | None = Field(default=None, ge=1)
+    gemini_budget_account_tpm: int | None = Field(default=None, ge=1)
+    gemini_budget_account_tpd: int | None = Field(default=None, ge=1)
+    gemini_budget_rpm: int | None = Field(default=None, ge=1)
+    gemini_budget_rpd: int | None = Field(default=None, ge=1)
+    gemini_budget_tpm: int | None = Field(default=None, ge=1)
+    gemini_budget_tpd: int | None = Field(default=None, ge=1)
+    gemini_budget_accounting_mode: Literal["total", "input"] = Field(
+        default="total",
+        description="Verified Gemini TPM/TPD accounting metric ('total' or 'input').",
+    )
+
+    @field_validator(
+        "groq_budget_rpm",
+        "groq_budget_rpd",
+        "groq_budget_tpm",
+        "groq_budget_tpd",
+        "gemini_budget_account_rpm",
+        "gemini_budget_account_rpd",
+        "gemini_budget_account_tpm",
+        "gemini_budget_account_tpd",
+        "gemini_budget_rpm",
+        "gemini_budget_rpd",
+        "gemini_budget_tpm",
+        "gemini_budget_tpd",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_empty_budget_int_to_none(cls, v: object) -> object:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
+
+    # ------------------------------------------------------------------
     # Analytical Engine & Query Security (M3/M4)
     # ------------------------------------------------------------------
     analysis_max_question_length: int = Field(
@@ -472,6 +549,49 @@ class Settings(BaseSettings):
                 "ANALYSIS_USER_QUOTA_RESERVATION_TTL_SECONDS must be >= "
                 "LLM_REQUEST_TIMEOUT_SECONDS."
             )
+        if not self.groq_budget_scope_key.strip() or not self.gemini_budget_scope_key.strip():
+            raise ValueError("Provider budget scope keys must be non-empty strings.")
+        for app_val, acc_val, dim_name in (
+            (self.groq_budget_rpm, self.groq_budget_account_rpm, "GROQ_BUDGET_RPM"),
+            (self.groq_budget_rpd, self.groq_budget_account_rpd, "GROQ_BUDGET_RPD"),
+            (self.groq_budget_tpm, self.groq_budget_account_tpm, "GROQ_BUDGET_TPM"),
+            (self.groq_budget_tpd, self.groq_budget_account_tpd, "GROQ_BUDGET_TPD"),
+            (self.gemini_budget_rpm, self.gemini_budget_account_rpm, "GEMINI_BUDGET_RPM"),
+            (self.gemini_budget_rpd, self.gemini_budget_account_rpd, "GEMINI_BUDGET_RPD"),
+            (self.gemini_budget_tpm, self.gemini_budget_account_tpm, "GEMINI_BUDGET_TPM"),
+            (self.gemini_budget_tpd, self.gemini_budget_account_tpd, "GEMINI_BUDGET_TPD"),
+        ):
+            if app_val is not None and acc_val is not None and app_val > acc_val:
+                raise ValueError(
+                    f"{dim_name} ({app_val}) cannot exceed verified account ceiling ({acc_val})."
+                )
+        if self.environment == "production":
+            if not self.llm_global_budget_enabled:
+                raise ValueError("LLM_GLOBAL_BUDGET_ENABLED cannot be disabled in production.")
+            active_providers = {self.llm_provider}
+            if self.llm_failover_enabled and self.llm_fallback_provider:
+                active_providers.add(self.llm_fallback_provider.strip().lower())
+            if "groq" in active_providers and any(
+                v is None
+                for v in (
+                    self.groq_budget_rpm,
+                    self.groq_budget_rpd,
+                    self.groq_budget_tpm,
+                    self.groq_budget_tpd,
+                )
+            ):
+                raise ValueError(
+                    "Verified GROQ_BUDGET_* ceilings are required when Groq is active "
+                    "in production."
+                )
+            if "gemini" in active_providers and any(
+                v is None
+                for v in (self.gemini_budget_rpm, self.gemini_budget_rpd, self.gemini_budget_tpm)
+            ):
+                raise ValueError(
+                    "Verified GEMINI_BUDGET_RPM, GEMINI_BUDGET_RPD, and GEMINI_BUDGET_TPM "
+                    "are required when Gemini is active in production."
+                )
         if self.google_oauth_enabled:
             if (
                 not self.google_oauth_client_id.strip()
