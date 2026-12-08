@@ -11,6 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 if TYPE_CHECKING:
+    from app.models.analysis_quota import AnalysisQuotaReservation
     from app.models.dataset import Dataset
     from app.models.oauth_identity import OAuthIdentity
     from app.models.session import Session
@@ -81,6 +82,12 @@ class User(Base):
     )
     oauth_identities: Mapped[list["OAuthIdentity"]] = relationship(
         "OAuthIdentity",
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    quota_reservations: Mapped[list["AnalysisQuotaReservation"]] = relationship(
+        "AnalysisQuotaReservation",
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,

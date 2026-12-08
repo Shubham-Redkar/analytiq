@@ -260,6 +260,38 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
+    # Persistent Per-User Analytical Query Quotas (M8.3.3)
+    # ------------------------------------------------------------------
+    analysis_user_quota_enabled: bool = Field(
+        default=True,
+        description="Enable persistent rolling-window per-user analytical query quota.",
+    )
+    analysis_user_quota_limit: int = Field(
+        default=10,
+        ge=1,
+        le=1000,
+        description="Maximum chargeable analytical questions per rolling window.",
+    )
+    analysis_user_quota_window_seconds: int = Field(
+        default=21600,
+        ge=60,
+        le=2592000,
+        description="Rolling quota window duration in seconds (default 6 hours = 21600s).",
+    )
+    analysis_user_quota_reservation_ttl_seconds: int = Field(
+        default=180,
+        ge=30,
+        le=3600,
+        description="Lifetime of an undispatched quota reservation before expiration.",
+    )
+    analysis_user_quota_retention_seconds: int = Field(
+        default=604800,
+        ge=86400,
+        le=7776000,
+        description="Retention horizon for terminal quota ledger records (default 7 days).",
+    )
+
+    # ------------------------------------------------------------------
     # Analytical Engine & Query Security (M3/M4)
     # ------------------------------------------------------------------
     analysis_max_question_length: int = Field(
@@ -430,6 +462,16 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "GEMINI_API_KEY is required when LLM_FALLBACK_PROVIDER is 'gemini'."
                 )
+        if self.environment == "production" and not self.analysis_user_quota_enabled:
+            raise ValueError("ANALYSIS_USER_QUOTA_ENABLED cannot be disabled in production.")
+        if (
+            self.analysis_user_quota_enabled
+            and self.analysis_user_quota_reservation_ttl_seconds < self.llm_request_timeout_seconds
+        ):
+            raise ValueError(
+                "ANALYSIS_USER_QUOTA_RESERVATION_TTL_SECONDS must be >= "
+                "LLM_REQUEST_TIMEOUT_SECONDS."
+            )
         if self.google_oauth_enabled:
             if (
                 not self.google_oauth_client_id.strip()
