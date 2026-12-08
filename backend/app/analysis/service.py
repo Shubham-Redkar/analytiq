@@ -3,6 +3,7 @@
 import logging
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.analysis.admission import (
@@ -28,7 +29,12 @@ from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings, get_settings
 from app.llm.contracts import LLMProvider
 from app.llm.exceptions import LLMError
-from app.llm.routing import RoutingContext, routing_context_scope
+from app.llm.routing import (
+    DispatchGuardLLMProvider,
+    FailoverLLMRouter,
+    RoutingContext,
+    routing_context_scope,
+)
 from app.models.dataset import Dataset
 from app.services.storage import StorageService, storage_service
 
@@ -46,7 +52,11 @@ class AnalysisService:
     ) -> None:
         self.settings = settings or get_settings()
         self.storage = storage_svc or storage_service
-        self.llm_provider = llm_provider
+        self.llm_provider: LLMProvider = (
+            llm_provider
+            if isinstance(llm_provider, (FailoverLLMRouter, DispatchGuardLLMProvider))
+            else DispatchGuardLLMProvider(llm_provider)
+        )
 
         self.planner = AnalyticalPlanner(
             provider=self.llm_provider,
@@ -78,10 +88,13 @@ class AnalysisService:
         self,
         dataset: Dataset,
         question: str,
+        *,
+        request_id: str | None = None,
+        on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> AnalyticalQueryResult:
         """Execute complete analytical query workflow."""
         start_time = time.perf_counter()
-        request_id = str(uuid.uuid4())
+        req_id = request_id or str(uuid.uuid4())
         trimmed_question = question.strip()
 
         # Enforce bounded admission and queue limits
@@ -89,17 +102,18 @@ class AnalysisService:
             timeout_seconds=self.settings.llm_request_timeout_seconds
         ) as remaining_timeout:
             routing_ctx = RoutingContext(
-                request_id=request_id,
-                workflow_id=request_id,
+                request_id=req_id,
+                workflow_id=req_id,
                 remaining_deadline_fn=lambda: max(
                     0.0, remaining_timeout - (time.perf_counter() - start_time)
                 ),
+                on_before_dispatch=on_before_dispatch,
             )
             with routing_context_scope(routing_ctx):
                 return await self._run_analysis_internal(
                     dataset=dataset,
                     question=trimmed_question,
-                    request_id=request_id,
+                    request_id=req_id,
                     start_time=start_time,
                     routing_ctx=routing_ctx,
                 )

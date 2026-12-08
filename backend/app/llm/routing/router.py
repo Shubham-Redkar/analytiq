@@ -99,6 +99,7 @@ class FailoverLLMRouter(LLMProvider):
                     timeout_seconds=min(req_timeout, remaining),
                 )
                 try:
+                    await ctx.notify_before_dispatch()
                     resp = await self._execute_single_attempt(
                         provider=self.primary,
                         provider_name=self.primary_name,
@@ -159,6 +160,7 @@ class FailoverLLMRouter(LLMProvider):
             timeout_seconds=min(req_timeout, rem_fb),
         )
         try:
+            await ctx.notify_before_dispatch()
             resp = await self._execute_single_attempt(
                 provider=self.fallback,
                 provider_name=self.fallback_name,

@@ -9,6 +9,7 @@ from app.llm.routing.contracts import (
     get_current_routing_context,
     routing_context_scope,
 )
+from app.llm.routing.dispatch_guard import DispatchGuardLLMProvider
 from app.llm.routing.policy import (
     classify_error_category,
     is_fallback_eligible,
@@ -20,6 +21,7 @@ from app.llm.routing.router import FailoverLLMRouter
 __all__ = [
     "CircuitBreaker",
     "CircuitState",
+    "DispatchGuardLLMProvider",
     "FailoverLLMRouter",
     "ProviderAttemptRecord",
     "ProviderProvenance",

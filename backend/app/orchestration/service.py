@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.analysis.admission import (
@@ -16,7 +16,12 @@ from app.analysis.query_executor import RestrictedQueryExecutor
 from app.analysis.sql_validator import SQLSecurityValidator
 from app.core.config import Settings, get_settings
 from app.llm.contracts import LLMProvider
-from app.llm.routing import RoutingContext, routing_context_scope
+from app.llm.routing import (
+    DispatchGuardLLMProvider,
+    FailoverLLMRouter,
+    RoutingContext,
+    routing_context_scope,
+)
 from app.models.dataset import Dataset
 from app.orchestration.agents.clarification import ClarificationAgent
 from app.orchestration.agents.interpreter import ResultInterpreterAgent
@@ -30,6 +35,7 @@ from app.orchestration.contracts import (
 from app.orchestration.graph import build_analytical_workflow_graph
 from app.orchestration.state import WorkflowState
 from app.orchestration.tracing import WorkflowTracer
+from app.services.quota_service import QuotaServiceError
 from app.services.storage import StorageService, storage_service
 from app.verification.service import EvidenceVerificationService
 
@@ -47,7 +53,11 @@ class OrchestrationService:
     ) -> None:
         self.settings = settings or get_settings()
         self.storage = storage_svc or storage_service
-        self.llm_provider = llm_provider
+        self.llm_provider: LLMProvider = (
+            llm_provider
+            if isinstance(llm_provider, (FailoverLLMRouter, DispatchGuardLLMProvider))
+            else DispatchGuardLLMProvider(llm_provider)
+        )
 
         # Sub-agents and deterministic tools
         self.supervisor = SupervisorAgent(
@@ -96,6 +106,7 @@ class OrchestrationService:
         request_id: str | None = None,
         conversation_context: str | None = None,
         on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
+        on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> OrchestrationResult:
         """Run the end-to-end multi-agent LangGraph workflow."""
         async with self.admission.acquire_ticket(
@@ -109,6 +120,7 @@ class OrchestrationService:
                 remaining_timeout=remaining_timeout,
                 conversation_context=conversation_context,
                 on_failover_event=on_failover_event,
+                on_before_dispatch=on_before_dispatch,
             )
 
     async def _execute_workflow_internal(
@@ -120,6 +132,7 @@ class OrchestrationService:
         remaining_timeout: float | None = None,
         conversation_context: str | None = None,
         on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
+        on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> OrchestrationResult:
         """Internal workflow execution within admission ticket."""
         req_id = request_id or str(uuid.uuid4())
@@ -191,6 +204,7 @@ class OrchestrationService:
             workflow_id=req_id,
             remaining_deadline_fn=lambda: budget.remaining_seconds,
             on_failover_event=on_failover_event,
+            on_before_dispatch=on_before_dispatch,
         )
 
         # 4. Execute graph asynchronously with deadline guard
@@ -217,6 +231,8 @@ class OrchestrationService:
                 trace_events=tracer.get_events(),
                 total_duration_ms=round((time.monotonic() - start_time) * 1000, 2),
             )
+        except QuotaServiceError:
+            raise
         except Exception as e:
             logger.exception("Unexpected LangGraph execution error: %s", e)
             return OrchestrationResult(

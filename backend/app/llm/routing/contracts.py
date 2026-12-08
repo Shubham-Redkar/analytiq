@@ -1,7 +1,8 @@
 """Contracts for provider routing, circuit state, attempt accounting, and provenance."""
 
+import asyncio
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -79,6 +80,7 @@ class RoutingContext:
         max_attempts_per_operation: int = 2,
         max_workflow_attempts: int = 8,
         on_failover_event: Callable[[dict[str, Any]], Any] | None = None,
+        on_before_dispatch: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self.request_id = request_id
         self.workflow_id = workflow_id or request_id
@@ -88,6 +90,9 @@ class RoutingContext:
         self.max_attempts_per_operation = max_attempts_per_operation
         self.max_workflow_attempts = max_workflow_attempts
         self.on_failover_event = on_failover_event
+        self.on_before_dispatch = on_before_dispatch
+        self.dispatch_charged: bool = False
+        self._dispatch_lock = asyncio.Lock()
         self.attempts: list[ProviderAttemptRecord] = []
         self.logical_calls: int = 0
         self.circuit_bypasses: int = 0
@@ -108,6 +113,17 @@ class RoutingContext:
 
     def record_attempt(self, record: ProviderAttemptRecord) -> None:
         self.attempts.append(record)
+
+    async def notify_before_dispatch(self) -> None:
+        """Invoke first-dispatch quota charge callback at most once per workflow."""
+        if self.dispatch_charged:
+            return
+        async with self._dispatch_lock:
+            if self.dispatch_charged:
+                return
+            if self.on_before_dispatch is not None:
+                await self.on_before_dispatch()
+            self.dispatch_charged = True
 
     def build_provenance(
         self,
