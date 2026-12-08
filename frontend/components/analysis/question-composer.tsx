@@ -4,10 +4,12 @@ import React, { useState, useRef, useEffect } from "react";
 import { Send, Square, Sparkles } from "lucide-react";
 
 interface QuestionComposerProps {
-  onSubmit: (question: string) => void;
+  onSubmit: (question: string) => Promise<boolean | void> | boolean | void;
   onCancel?: () => void;
   isRunning?: boolean;
   disabled?: boolean;
+  quotaExhausted?: boolean;
+  quotaExhaustedReason?: string;
   suggestedQuestions?: string[];
 }
 
@@ -16,10 +18,13 @@ export function QuestionComposer({
   onCancel,
   isRunning = false,
   disabled = false,
+  quotaExhausted = false,
+  quotaExhaustedReason,
   suggestedQuestions = [],
 }: QuestionComposerProps) {
   const [question, setQuestion] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const submittingRef = useRef(false);
 
   // Auto-grow textarea height
   useEffect(() => {
@@ -31,23 +36,45 @@ export function QuestionComposer({
 
   const handleSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    // Do not allow submission while an analysis is running or disabled
-    if (isRunning || disabled) return;
+    // Do not allow submission while an analysis is running, disabled, quota-exhausted, or double-clicked
+    if (isRunning || disabled || quotaExhausted || submittingRef.current) return;
     const trimmed = question.trim();
     if (!trimmed || trimmed.length < 3) return;
-    onSubmit(trimmed);
+    submittingRef.current = true;
+    const prevDraft = question;
     setQuestion("");
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto";
+    }
+    try {
+      const outcome = onSubmit(trimmed);
+      if (outcome && typeof (outcome as Promise<unknown>).then === "function") {
+        void (outcome as Promise<boolean | void>)
+          .then((res) => {
+            if (res === false) {
+              setQuestion((curr) => (curr === "" ? prevDraft : curr));
+            }
+          })
+          .finally(() => {
+            submittingRef.current = false;
+          });
+        return;
+      }
+      if (outcome === false) {
+        setQuestion(prevDraft);
+      }
+      submittingRef.current = false;
+    } catch {
+      submittingRef.current = false;
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      // Only submit if not running
-      if (!isRunning) {
-        handleSubmit();
+      // Only submit if not running or quota-exhausted
+      if (!isRunning && !quotaExhausted) {
+        void handleSubmit();
       }
     }
   };
@@ -114,10 +141,20 @@ export function QuestionComposer({
           ) : (
             <button
               type="submit"
-              disabled={disabled || !question.trim() || question.trim().length < 3}
+              disabled={
+                disabled || quotaExhausted || !question.trim() || question.trim().length < 3
+              }
               className="p-2.5 rounded-lg bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-40 transition flex items-center justify-center cursor-pointer shadow-2xs"
-              title="Submit analytical question"
-              aria-label="Submit analytical question"
+              title={
+                quotaExhausted
+                  ? quotaExhaustedReason || "Rolling analysis query limit reached"
+                  : "Submit analytical question"
+              }
+              aria-label={
+                quotaExhausted
+                  ? quotaExhaustedReason || "Rolling analysis query limit reached"
+                  : "Submit analytical question"
+              }
             >
               <Send className="h-4 w-4" />
             </button>

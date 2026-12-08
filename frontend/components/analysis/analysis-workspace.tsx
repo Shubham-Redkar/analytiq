@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
 import type { Dataset } from "../../lib/types";
 import type {
+  AnalysisQuotaStatus,
   WorkflowAnalysisResponse,
   AnalysisSessionSummary,
   AnalysisStatusResponse,
@@ -12,6 +13,7 @@ import type {
 } from "../../lib/analysis-types";
 import { api, ApiError } from "../../lib/api";
 import { QuestionComposer } from "./question-composer";
+import { QuotaIndicator, computeQuotaRestoreMs, formatCountdownDuration } from "./quota-indicator";
 import { AnalysisResponseCard } from "./analysis-response-card";
 import { WorkflowProgress } from "./workflow-progress";
 import { AnalysisHistorySidebar } from "./analysis-history-sidebar";
@@ -80,6 +82,10 @@ export function AnalysisWorkspace({
   const [isCreatingReport, setIsCreatingReport] = useState(false);
   const [turns, setTurns] = useState<ConversationTurn[]>([]);
   const [providerStatus, setProviderStatus] = useState<AnalysisStatusResponse | null>(null);
+  const [quotaStatus, setQuotaStatus] = useState<AnalysisQuotaStatus | null>(null);
+  const [quotaFetchedAtMs, setQuotaFetchedAtMs] = useState<number | undefined>(undefined);
+  const [quotaLoading, setQuotaLoading] = useState<boolean>(true);
+  const [quotaError, setQuotaError] = useState<boolean>(false);
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [currentProgressEvent, setCurrentProgressEvent] = useState<StreamProgressEvent | null>(
     null
@@ -137,6 +143,62 @@ export function AnalysisWorkspace({
 
   const activeRequestIdRef = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const idempotencyKeysRef = useRef<Map<string, string>>(new Map());
+
+  const refreshQuota = React.useCallback(async () => {
+    const fetcher = api.getAnalysisQuota;
+    if (!fetcher) {
+      setQuotaLoading(false);
+      return;
+    }
+    try {
+      setQuotaError(false);
+      const q = await fetcher();
+      setQuotaStatus(q);
+      setQuotaFetchedAtMs(Date.now());
+    } catch {
+      setQuotaError(true);
+    } finally {
+      setQuotaLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const fetcher = api.getAnalysisQuota;
+    if (fetcher) {
+      fetcher()
+        .then((q) => {
+          if (active) {
+            setQuotaStatus(q);
+            setQuotaFetchedAtMs(Date.now());
+            setQuotaError(false);
+          }
+        })
+        .catch(() => {
+          if (active) {
+            setQuotaError(true);
+          }
+        })
+        .finally(() => {
+          if (active) {
+            setQuotaLoading(false);
+          }
+        });
+    } else {
+      Promise.resolve().then(() => {
+        if (active) setQuotaLoading(false);
+      });
+    }
+    const handleFocus = () => {
+      void refreshQuota();
+    };
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [refreshQuota]);
 
   // Load sessions for active dataset
   const loadSessions = React.useCallback(async () => {
@@ -337,13 +399,25 @@ export function AnalysisWorkspace({
 
   // Submit analytical question via SSE Streaming with optimistic user message
   const handleSubmitQuestion = React.useCallback(
-    async (question: string, retryTurnId?: string) => {
+    async (question: string, retryTurnId?: string): Promise<boolean> => {
       if (!activeDatasetId) {
         setGeneralError("Please select a ready dataset before submitting questions.");
-        return;
+        return false;
+      }
+
+      if (quotaStatus?.enabled && quotaStatus.remaining <= 0) {
+        return false;
       }
 
       const turnId = retryTurnId || `turn_${Date.now()}`;
+      let idempotencyKey = idempotencyKeysRef.current.get(turnId);
+      if (!idempotencyKey) {
+        idempotencyKey =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        idempotencyKeysRef.current.set(turnId, idempotencyKey);
+      }
       const startTime = Date.now();
 
       if (retryTurnId) {
@@ -380,6 +454,7 @@ export function AnalysisWorkspace({
 
       const abortController = new AbortController();
       abortControllerRef.current = abortController;
+      let quotaUpdatedFromError = false;
 
       try {
         // Fetch authenticated SSE stream
@@ -387,22 +462,41 @@ export function AnalysisWorkspace({
           method: "POST",
           headers: {
             "Content-Type": "application/json",
+            "X-Idempotency-Key": idempotencyKey,
           },
           credentials: "include",
           signal: abortController.signal,
           body: JSON.stringify({
             question,
             session_id: activeSessionIdRef.current || activeSessionId || undefined,
+            idempotency_key: idempotencyKey,
           }),
         });
 
         if (!response.ok) {
           const errJson = await response.json().catch(() => ({}));
-          const userMsg = mapErrorToUserFriendlyMessage(
-            response.status,
-            errJson.detail || `Server error ${response.status}`
-          );
-          throw new ApiError(userMsg, response.status);
+          const detailObj =
+            errJson?.detail && typeof errJson.detail === "object" ? errJson.detail : null;
+          if (response.status === 429 && detailObj?.code === "ANALYSIS_QUOTA_EXCEEDED") {
+            if (detailObj.quota) {
+              setQuotaStatus(detailObj.quota as AnalysisQuotaStatus);
+              setQuotaFetchedAtMs(Date.now());
+              quotaUpdatedFromError = true;
+            } else {
+              void refreshQuota();
+            }
+            if (!retryTurnId) {
+              setTurns((prev) => prev.filter((t) => t.id !== turnId));
+              idempotencyKeysRef.current.delete(turnId);
+            }
+            return false;
+          }
+          const detailMsg =
+            typeof errJson?.detail === "string"
+              ? errJson.detail
+              : detailObj?.message || `Server error ${response.status}`;
+          const userMsg = mapErrorToUserFriendlyMessage(response.status, detailMsg);
+          throw new ApiError(userMsg, response.status, undefined, detailObj?.code);
         }
 
         if (!response.body) {
@@ -530,9 +624,13 @@ export function AnalysisWorkspace({
         setActiveTurnId(null);
         activeRequestIdRef.current = null;
         abortControllerRef.current = null;
+        if (!quotaUpdatedFromError) {
+          void refreshQuota();
+        }
       }
+      return true;
     },
-    [activeDatasetId, activeSessionId, loadSessions]
+    [activeDatasetId, activeSessionId, loadSessions, quotaStatus, refreshQuota]
   );
 
   const handleCancel = async () => {
@@ -712,6 +810,14 @@ export function AnalysisWorkspace({
 
           {activeDataset && (
             <div className="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
+              <QuotaIndicator
+                quota={quotaStatus}
+                fetchedAtMs={quotaFetchedAtMs}
+                loading={quotaLoading}
+                error={quotaError}
+                onRetry={() => void refreshQuota()}
+                onCountdownElapsed={() => void refreshQuota()}
+              />
               {providerStatus && (
                 <div
                   className={cn(
@@ -903,12 +1009,51 @@ export function AnalysisWorkspace({
         </div>
 
         {/* Sticky Question Composer Footer */}
-        <footer className="border-t p-3 sm:p-4 bg-background/95 backdrop-blur-xs shrink-0 max-w-4xl w-full mx-auto">
+        <footer className="border-t p-3 sm:p-4 bg-background/95 backdrop-blur-xs shrink-0 max-w-4xl w-full mx-auto space-y-2.5">
+          {quotaStatus?.enabled && quotaStatus.remaining <= 0 && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-foreground space-y-1"
+            >
+              <div className="font-semibold text-rose-700 dark:text-rose-300">
+                Analysis limit reached
+              </div>
+              <p className="text-muted-foreground">
+                You&apos;ve used all {quotaStatus.limit} queries in your rolling six-hour window.
+                {quotaStatus.next_available_at && (
+                  <>
+                    {" "}
+                    Next query available in{" "}
+                    <span className="font-medium text-foreground">
+                      {formatCountdownDuration(
+                        computeQuotaRestoreMs(
+                          quotaStatus,
+                          quotaFetchedAtMs ?? 0,
+                          quotaFetchedAtMs
+                        ) ?? 0
+                      )}
+                    </span>
+                    .
+                  </>
+                )}
+              </p>
+              <p className="text-muted-foreground">
+                Your datasets, previous analyses and reports remain accessible.
+              </p>
+            </div>
+          )}
           <QuestionComposer
             onSubmit={handleSubmitQuestion}
             onCancel={handleCancel}
             isRunning={isRunning}
             disabled={!activeDataset || activeDataset.status !== "ready"}
+            quotaExhausted={Boolean(quotaStatus?.enabled && quotaStatus.remaining <= 0)}
+            quotaExhaustedReason={
+              quotaStatus?.enabled && quotaStatus.remaining <= 0
+                ? `You have used all ${quotaStatus.limit} analysis queries in your rolling six-hour window.`
+                : undefined
+            }
             suggestedQuestions={turns.length === 0 ? [] : suggestedQuestions}
           />
         </footer>

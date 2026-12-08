@@ -220,6 +220,23 @@ export interface StreamProgressEvent {
 export type ConversationItemStatus =
   "pending" | "processing" | "completed" | "failed" | "cancelled";
 
+export interface AnalysisQuotaStatus {
+  enabled: boolean;
+  limit: number;
+  window_seconds: number;
+  used: number;
+  reserved: number;
+  remaining: number;
+  next_available_at?: string | null;
+  server_time: string;
+}
+
+export interface QuotaExceededPayload {
+  code: string;
+  message: string;
+  quota: AnalysisQuotaStatus;
+}
+
 export interface ConversationTurn {
   id: string;
   question: string;

@@ -19,17 +19,27 @@ export type ApiErrorCategory =
 export class ApiError extends Error {
   status: number;
   category: ApiErrorCategory;
+  code?: string;
+  quota?: import("./analysis-types").AnalysisQuotaStatus;
 
-  constructor(message: string, status: number, category?: ApiErrorCategory) {
+  constructor(
+    message: string,
+    status: number,
+    category?: ApiErrorCategory,
+    code?: string,
+    quota?: import("./analysis-types").AnalysisQuotaStatus
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.category = category || ApiError.categorizeStatus(status);
+    this.code = code;
+    this.quota = quota;
   }
 
   static categorizeStatus(status: number): ApiErrorCategory {
     if (status === 401) return "credentials";
-    if (status === 423) return "throttled";
+    if (status === 423 || status === 429) return "throttled";
     if (status === 403) return "security";
     if (status >= 500) return "server";
     if (status === 0) return "network";
@@ -260,6 +270,12 @@ export const api = {
   // Analysis Sessions & Workflow APIs (M6)
   async getAnalysisStatus(): Promise<import("./analysis-types").AnalysisStatusResponse> {
     return request<import("./analysis-types").AnalysisStatusResponse>("/api/v1/analysis/status");
+  },
+
+  async getAnalysisQuota(): Promise<import("./analysis-types").AnalysisQuotaStatus> {
+    return request<import("./analysis-types").AnalysisQuotaStatus>("/api/v1/analysis/quota", {
+      cache: "no-store",
+    });
   },
 
   async listAnalysisSessions(
