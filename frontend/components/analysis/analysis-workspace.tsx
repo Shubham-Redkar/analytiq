@@ -59,6 +59,26 @@ function mapErrorToUserFriendlyMessage(status: number, message: string): string 
   return message || "Unable to complete this analysis. Please try again.";
 }
 
+function formatCapacityRetryText(retryAt?: string | null): string | null {
+  if (!retryAt) return null;
+  const parsed = new Date(retryAt);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const diffMs = parsed.getTime() - Date.now();
+  if (diffMs > 0 && diffMs < 60 * 60 * 1000) {
+    return `Estimated availability in about ${formatCountdownDuration(diffMs)}.`;
+  }
+  return `Estimated availability around ${parsed.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  })}.`;
+}
+
+interface SharedCapacityNotice {
+  message: string;
+  retryAt?: string | null;
+  userQuotaCharged: boolean;
+}
+
 interface AnalysisWorkspaceProps {
   initialDatasets: Dataset[];
   selectedDatasetId?: string | null;
@@ -105,10 +125,28 @@ export function AnalysisWorkspace({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [showMobileHistory]);
   const [generalError, setGeneralError] = useState<string | null>(null);
+  const [sharedCapacityNotice, setSharedCapacityNotice] = useState<SharedCapacityNotice | null>(
+    null
+  );
 
   const activeDataset = useMemo(() => {
     return datasets.find((d) => d.id === activeDatasetId);
   }, [datasets, activeDatasetId]);
+
+  const refreshProviderStatus = React.useCallback(async () => {
+    const probe = api.getAnalysisStatus?.();
+    if (!probe) {
+      return;
+    }
+    try {
+      const res = await probe;
+      if (res && typeof res.provider === "string") {
+        setProviderStatus(res);
+      }
+    } catch {
+      // Non-blocking status probe
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -455,6 +493,8 @@ export function AnalysisWorkspace({
       const abortController = new AbortController();
       abortControllerRef.current = abortController;
       let quotaUpdatedFromError = false;
+      let rejectedPreDispatchCapacity = false;
+      let handledTerminalError = false;
 
       try {
         // Fetch authenticated SSE stream
@@ -491,12 +531,58 @@ export function AnalysisWorkspace({
             }
             return false;
           }
+          if (
+            response.status === 503 &&
+            (detailObj?.code === "AI_CAPACITY_UNAVAILABLE" ||
+              detailObj?.code === "AI_BUDGET_EXHAUSTED")
+          ) {
+            const userQuotaCharged = Boolean(detailObj.user_quota_charged);
+            setSharedCapacityNotice({
+              message:
+                typeof detailObj.message === "string" && detailObj.message
+                  ? detailObj.message
+                  : "Shared AI capacity is currently limited.",
+              retryAt: typeof detailObj.retry_at === "string" ? detailObj.retry_at : null,
+              userQuotaCharged,
+            });
+            if (!retryTurnId && !userQuotaCharged) {
+              setTurns((prev) => prev.filter((t) => t.id !== turnId));
+              idempotencyKeysRef.current.delete(turnId);
+            } else {
+              setTurns((prev) =>
+                prev.map((t) =>
+                  t.id === turnId
+                    ? {
+                        ...t,
+                        status: "failed",
+                        errorMessage:
+                          "Shared AI capacity is temporarily unavailable. Please try again later.",
+                      }
+                    : t
+                )
+              );
+            }
+            void refreshProviderStatus();
+            void refreshQuota();
+            quotaUpdatedFromError = true;
+            return !userQuotaCharged && !retryTurnId ? false : true;
+          }
           const detailMsg =
             typeof errJson?.detail === "string"
               ? errJson.detail
               : detailObj?.message || `Server error ${response.status}`;
           const userMsg = mapErrorToUserFriendlyMessage(response.status, detailMsg);
-          throw new ApiError(userMsg, response.status, undefined, detailObj?.code);
+          throw new ApiError(
+            userMsg,
+            response.status,
+            undefined,
+            detailObj?.code,
+            undefined,
+            typeof detailObj?.retry_at === "string" ? detailObj.retry_at : null,
+            typeof detailObj?.user_quota_charged === "boolean"
+              ? detailObj.user_quota_charged
+              : undefined
+          );
         }
 
         if (!response.body) {
@@ -541,6 +627,7 @@ export function AnalysisWorkspace({
 
                 if (event.event_type === "result" && event.result) {
                   receivedResult = event.result;
+                  setSharedCapacityNotice(null);
                   if (event.result.session_id) {
                     activeSessionIdRef.current = event.result.session_id;
                     setActiveSessionId(event.result.session_id);
@@ -558,7 +645,9 @@ export function AnalysisWorkspace({
                     )
                   );
                   loadSessions();
+                  void refreshProviderStatus();
                 } else if (event.event_type === "cancelled") {
+                  handledTerminalError = true;
                   setTurns((prev) =>
                     prev.map((t) =>
                       t.id === turnId
@@ -567,12 +656,44 @@ export function AnalysisWorkspace({
                     )
                   );
                 } else if (event.event_type === "error") {
-                  const msg = (event.payload?.detail as string) || "Workflow encountered an error.";
-                  setTurns((prev) =>
-                    prev.map((t) =>
-                      t.id === turnId ? { ...t, status: "failed", errorMessage: msg } : t
-                    )
-                  );
+                  handledTerminalError = true;
+                  const isCapacityError =
+                    event.status === "capacity_limited" ||
+                    event.payload?.code === "AI_CAPACITY_UNAVAILABLE";
+                  if (isCapacityError) {
+                    const userQuotaCharged = Boolean(event.payload?.user_quota_charged);
+                    const retryAt =
+                      typeof event.payload?.retry_at === "string" ? event.payload.retry_at : null;
+                    const msg =
+                      typeof event.payload?.detail === "string" && event.payload.detail
+                        ? event.payload.detail
+                        : "Shared AI capacity is temporarily unavailable. Please try again later.";
+                    setSharedCapacityNotice({
+                      message: msg,
+                      retryAt,
+                      userQuotaCharged,
+                    });
+                    if (!userQuotaCharged && !retryTurnId) {
+                      rejectedPreDispatchCapacity = true;
+                      setTurns((prev) => prev.filter((t) => t.id !== turnId));
+                      idempotencyKeysRef.current.delete(turnId);
+                    } else {
+                      setTurns((prev) =>
+                        prev.map((t) =>
+                          t.id === turnId ? { ...t, status: "failed", errorMessage: msg } : t
+                        )
+                      );
+                    }
+                    void refreshProviderStatus();
+                  } else {
+                    const msg =
+                      (event.payload?.detail as string) || "Workflow encountered an error.";
+                    setTurns((prev) =>
+                      prev.map((t) =>
+                        t.id === turnId ? { ...t, status: "failed", errorMessage: msg } : t
+                      )
+                    );
+                  }
                 }
               } catch {
                 // Parse error
@@ -582,7 +703,7 @@ export function AnalysisWorkspace({
         }
 
         // If stream ended without error and without receiving result (unexpected termination)
-        if (!receivedResult) {
+        if (!receivedResult && !handledTerminalError) {
           setTurns((prev) =>
             prev.map((t) => {
               if (t.id === turnId && t.status === "processing") {
@@ -628,9 +749,16 @@ export function AnalysisWorkspace({
           void refreshQuota();
         }
       }
-      return true;
+      return !rejectedPreDispatchCapacity;
     },
-    [activeDatasetId, activeSessionId, loadSessions, quotaStatus, refreshQuota]
+    [
+      activeDatasetId,
+      activeSessionId,
+      loadSessions,
+      quotaStatus,
+      refreshProviderStatus,
+      refreshQuota,
+    ]
   );
 
   const handleCancel = async () => {
@@ -850,7 +978,9 @@ export function AnalysisWorkspace({
                   <span className="truncate">
                     {providerStatus.routing_mode === "automatic"
                       ? !providerStatus.analysis_available
-                        ? "Cloud AI · Unavailable"
+                        ? providerStatus.availability === "capacity_limited"
+                          ? "Cloud AI · Capacity limited"
+                          : "Cloud AI · Unavailable"
                         : providerStatus.availability === "degraded"
                           ? `Cloud AI · Backup (${
                               providerStatus.fallback?.provider === "groq"
@@ -858,9 +988,14 @@ export function AnalysisWorkspace({
                                 : providerStatus.fallback?.provider || "Backup"
                             })`
                           : "Cloud AI · Automatic"
-                      : `${
-                          providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"
-                        } · ${providerStatus.model}`}
+                      : !providerStatus.analysis_available &&
+                          providerStatus.availability === "capacity_limited"
+                        ? `${
+                            providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"
+                          } · Capacity limited`
+                        : `${
+                            providerStatus.processing_mode === "cloud" ? "Cloud AI" : "Local AI"
+                          } · ${providerStatus.model}`}
                   </span>
                 </div>
               )}
@@ -1010,6 +1145,40 @@ export function AnalysisWorkspace({
 
         {/* Sticky Question Composer Footer */}
         <footer className="border-t p-3 sm:p-4 bg-background/95 backdrop-blur-xs shrink-0 max-w-4xl w-full mx-auto space-y-2.5">
+          {(sharedCapacityNotice || providerStatus?.availability === "capacity_limited") && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-foreground space-y-1"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-semibold text-amber-800 dark:text-amber-300">
+                  AI analysis is temporarily unavailable
+                </div>
+                {sharedCapacityNotice && (
+                  <button
+                    type="button"
+                    onClick={() => setSharedCapacityNotice(null)}
+                    aria-label="Dismiss shared capacity notice"
+                    className="text-muted-foreground hover:text-foreground cursor-pointer text-[11px]"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+              <p className="text-muted-foreground">
+                Shared AI capacity is currently limited.{" "}
+                {sharedCapacityNotice && !sharedCapacityNotice.userQuotaCharged
+                  ? "This request did not use one of your analysis queries. "
+                  : ""}
+                {formatCapacityRetryText(sharedCapacityNotice?.retryAt) ??
+                  "Please try again shortly."}
+              </p>
+              <p className="text-muted-foreground">
+                Your datasets, previous analyses and reports remain accessible.
+              </p>
+            </div>
+          )}
           {quotaStatus?.enabled && quotaStatus.remaining <= 0 && (
             <div
               role="status"

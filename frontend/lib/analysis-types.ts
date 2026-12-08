@@ -237,6 +237,13 @@ export interface QuotaExceededPayload {
   quota: AnalysisQuotaStatus;
 }
 
+export interface SharedCapacityErrorPayload {
+  code: "AI_CAPACITY_UNAVAILABLE" | string;
+  message: string;
+  retry_at?: string | null;
+  user_quota_charged: boolean;
+}
+
 export interface ConversationTurn {
   id: string;
   question: string;

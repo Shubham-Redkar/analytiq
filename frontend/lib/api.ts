@@ -21,13 +21,17 @@ export class ApiError extends Error {
   category: ApiErrorCategory;
   code?: string;
   quota?: import("./analysis-types").AnalysisQuotaStatus;
+  retryAt?: string | null;
+  userQuotaCharged?: boolean;
 
   constructor(
     message: string,
     status: number,
     category?: ApiErrorCategory,
     code?: string,
-    quota?: import("./analysis-types").AnalysisQuotaStatus
+    quota?: import("./analysis-types").AnalysisQuotaStatus,
+    retryAt?: string | null,
+    userQuotaCharged?: boolean
   ) {
     super(message);
     this.name = "ApiError";
@@ -35,6 +39,8 @@ export class ApiError extends Error {
     this.category = category || ApiError.categorizeStatus(status);
     this.code = code;
     this.quota = quota;
+    this.retryAt = retryAt;
+    this.userQuotaCharged = userQuotaCharged;
   }
 
   static categorizeStatus(status: number): ApiErrorCategory {
@@ -72,15 +78,45 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (!response.ok) {
     let errorMessage = `Request failed with status ${response.status}`;
+    let errorCode: string | undefined;
+    let quota: import("./analysis-types").AnalysisQuotaStatus | undefined;
+    let retryAt: string | null | undefined;
+    let userQuotaCharged: boolean | undefined;
     try {
-      const errorData = (await response.json()) as ApiErrorResponse;
-      if (errorData?.detail) {
+      const errorData = (await response.json()) as {
+        detail?:
+          | ApiErrorResponse["detail"]
+          | {
+              code?: string;
+              message?: string;
+              quota?: import("./analysis-types").AnalysisQuotaStatus;
+              retry_at?: string | null;
+              user_quota_charged?: boolean;
+            };
+      };
+      if (typeof errorData?.detail === "string") {
         errorMessage = errorData.detail;
+      } else if (errorData?.detail && typeof errorData.detail === "object") {
+        if (errorData.detail.message) errorMessage = errorData.detail.message;
+        if (errorData.detail.code) errorCode = errorData.detail.code;
+        if (errorData.detail.quota) quota = errorData.detail.quota;
+        if ("retry_at" in errorData.detail) retryAt = errorData.detail.retry_at ?? null;
+        if (typeof errorData.detail.user_quota_charged === "boolean") {
+          userQuotaCharged = errorData.detail.user_quota_charged;
+        }
       }
     } catch {
       // Non-JSON error body
     }
-    throw new ApiError(errorMessage, response.status);
+    throw new ApiError(
+      errorMessage,
+      response.status,
+      undefined,
+      errorCode,
+      quota,
+      retryAt,
+      userQuotaCharged
+    );
   }
 
   // A JSON endpoint returning 204 or empty text is an unexpected contract violation
@@ -141,15 +177,45 @@ async function requestVoid(endpoint: string, options: RequestInit = {}): Promise
 
   if (!response.ok) {
     let errorMessage = `Request failed with status ${response.status}`;
+    let errorCode: string | undefined;
+    let quota: import("./analysis-types").AnalysisQuotaStatus | undefined;
+    let retryAt: string | null | undefined;
+    let userQuotaCharged: boolean | undefined;
     try {
-      const errorData = (await response.json()) as ApiErrorResponse;
-      if (errorData?.detail) {
+      const errorData = (await response.json()) as {
+        detail?:
+          | ApiErrorResponse["detail"]
+          | {
+              code?: string;
+              message?: string;
+              quota?: import("./analysis-types").AnalysisQuotaStatus;
+              retry_at?: string | null;
+              user_quota_charged?: boolean;
+            };
+      };
+      if (typeof errorData?.detail === "string") {
         errorMessage = errorData.detail;
+      } else if (errorData?.detail && typeof errorData.detail === "object") {
+        if (errorData.detail.message) errorMessage = errorData.detail.message;
+        if (errorData.detail.code) errorCode = errorData.detail.code;
+        if (errorData.detail.quota) quota = errorData.detail.quota;
+        if ("retry_at" in errorData.detail) retryAt = errorData.detail.retry_at ?? null;
+        if (typeof errorData.detail.user_quota_charged === "boolean") {
+          userQuotaCharged = errorData.detail.user_quota_charged;
+        }
       }
     } catch {
       // Non-JSON error body
     }
-    throw new ApiError(errorMessage, response.status);
+    throw new ApiError(
+      errorMessage,
+      response.status,
+      undefined,
+      errorCode,
+      quota,
+      retryAt,
+      userQuotaCharged
+    );
   }
 }
 
