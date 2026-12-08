@@ -5,9 +5,9 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import Any, NoReturn
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from fastapi.responses import StreamingResponse
 
 from app.analysis.admission import AnalyticalOverloadError
@@ -24,10 +24,24 @@ from app.schemas.analysis import (
     AnalysisStatusResponse,
     WorkflowAnalysisResponse,
 )
+from app.schemas.quota import QuotaStatusResponse
 from app.schemas.stream import CancellationResponse, StreamProgressEvent
 from app.services.cancellation_registry import cancellation_registry
 from app.services.dataset_service import dataset_service
 from app.services.history_service import history_service
+from app.services.quota_service import (
+    AnalysisQuotaExceededError,
+    QuotaAdmissionDecision,
+    QuotaDuplicateInProgressError,
+    QuotaDuplicateProcessedError,
+    QuotaIdempotencyConflictError,
+    QuotaServiceError,
+    QuotaStorageUnavailableError,
+    compute_request_fingerprint,
+    make_session_factory_from_db,
+    quota_service,
+    validate_idempotency_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +112,156 @@ async def check_analysis_status(
     )
 
 
+def _raise_quota_http_exception(exc: QuotaServiceError) -> NoReturn:
+    """Translate QuotaServiceError subclasses into structured HTTP responses."""
+    if isinstance(exc, AnalysisQuotaExceededError):
+        headers: dict[str, str] | None = None
+        if exc.retry_after_seconds is not None:
+            headers = {"Retry-After": str(exc.retry_after_seconds)}
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": exc.code,
+                "message": exc.message,
+                "quota": exc.quota.model_dump(mode="json"),
+            },
+            headers=headers,
+        ) from exc
+    if isinstance(
+        exc,
+        (
+            QuotaIdempotencyConflictError,
+            QuotaDuplicateInProgressError,
+            QuotaDuplicateProcessedError,
+        ),
+    ):
+        sess_id = getattr(exc, "session_id", None)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": exc.code,
+                "message": exc.message,
+                "request_id": getattr(exc, "request_id", None),
+                "session_id": str(sess_id) if sess_id is not None else None,
+            },
+        ) from exc
+    if isinstance(exc, QuotaStorageUnavailableError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={"code": exc.code, "message": exc.message},
+    ) from exc
+
+
+async def _admit_analytical_quota(
+    *,
+    db: DatabaseSession,
+    user_id: uuid.UUID,
+    dataset_id: uuid.UUID,
+    payload: AnalysisQueryRequest,
+    endpoint_kind: str,
+    x_idempotency_key: str | None,
+    settings: Settings,
+) -> QuotaAdmissionDecision:
+    """Validate idempotency key and atomically reserve a quota slot."""
+    raw_key = x_idempotency_key if x_idempotency_key is not None else payload.idempotency_key
+    try:
+        idem_key = validate_idempotency_key(raw_key)
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_IDEMPOTENCY_KEY", "message": str(ve)},
+        ) from ve
+
+    fingerprint = compute_request_fingerprint(
+        user_id=user_id,
+        dataset_id=dataset_id,
+        endpoint_kind=endpoint_kind,
+        question=payload.question,
+        session_id=payload.session_id,
+    )
+    req_id = str(uuid.uuid4())
+    session_factory = make_session_factory_from_db(db)
+    try:
+        return await quota_service.reserve_or_check_idempotency(
+            session_factory,
+            user_id=user_id,
+            request_id=req_id,
+            idempotency_key=idem_key,
+            request_fingerprint=fingerprint,
+            endpoint_kind=endpoint_kind,
+            session_id=payload.session_id,
+            settings=settings,
+        )
+    except QuotaServiceError as qse:
+        _raise_quota_http_exception(qse)
+
+
+async def _try_replay_workflow_run(
+    *,
+    db: DatabaseSession,
+    user_id: uuid.UUID,
+    dataset_id: uuid.UUID,
+    session_id: uuid.UUID,
+    request_id: str,
+) -> WorkflowAnalysisResponse | None:
+    """Safely replay an already-completed analytical run for an idempotent retry."""
+    session_resp = await history_service.get_session(db=db, session_id=session_id, user_id=user_id)
+    if session_resp is None:
+        return None
+    for run in session_resp.runs:
+        if run.request_id == request_id:
+            return WorkflowAnalysisResponse(
+                request_id=run.request_id,
+                dataset_id=dataset_id,
+                session_id=session_resp.id,
+                status=run.status,
+                question=run.question,
+                intent=run.intent,
+                clarification=run.clarification,
+                interpretation=None,
+                executed_sql=run.executed_sql,
+                columns=run.columns,
+                rows=run.rows,
+                returned_row_count=run.returned_row_count,
+                dataset_row_count=run.dataset_row_count,
+                total_row_count=run.total_row_count,
+                truncated=run.truncated,
+                unsupported_reason=run.unsupported_reason,
+                error_message=run.error_message,
+                evidence=run.evidence,
+                verification=run.verification,
+                provenance=run.evidence.provenance if run.evidence else None,
+            )
+    return None
+
+
+@router.get(
+    "/quota",
+    response_model=QuotaStatusResponse,
+    summary="Get authenticated user's rolling analytical query quota status",
+)
+async def get_analysis_quota_status(
+    response: Response,
+    current_user: CurrentUser,
+    db: DatabaseSession,
+    settings: Settings = Depends(get_settings),  # noqa: B008
+) -> QuotaStatusResponse:
+    """Return authoritative rolling-window analytical usage for the authenticated user."""
+    response.headers["Cache-Control"] = "no-store, private"
+    try:
+        return await quota_service.get_quota_status(
+            db,
+            user_id=current_user.id,
+            settings=settings,
+        )
+    except QuotaServiceError as qse:
+        _raise_quota_http_exception(qse)
+
+
 @router.post(
     "/{dataset_id}/query",
     response_model=AnalysisQueryResponse,
@@ -108,6 +272,8 @@ async def execute_dataset_query(
     payload: AnalysisQueryRequest,
     current_user: CurrentUser,
     db: DatabaseSession,
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+    settings: Settings = Depends(get_settings),  # noqa: B008
     analysis_service: AnalysisService = Depends(get_analysis_service),  # noqa: B008
 ) -> AnalysisQueryResponse:
     """Execute authenticated analytical query against authorized dataset.
@@ -116,6 +282,7 @@ async def execute_dataset_query(
     - User authentication (CurrentUser)
     - Dataset ownership (404 if not found or owned by another user)
     - Dataset readiness (must be in status 'ready')
+    - Persistent rolling-window per-user quota and idempotency
     - AST-based SQL security policy and DuckDB execution isolation
     """
     dataset = await dataset_service.get_dataset(
@@ -135,17 +302,83 @@ async def execute_dataset_query(
             detail=f"Dataset is in '{dataset.status}' state and not ready for analytical queries.",
         )
 
+    decision = await _admit_analytical_quota(
+        db=db,
+        user_id=current_user.id,
+        dataset_id=dataset_id,
+        payload=payload,
+        endpoint_kind="query",
+        x_idempotency_key=x_idempotency_key,
+        settings=settings,
+    )
+    session_factory = make_session_factory_from_db(db)
+    reservation_id = decision.reservation_id
+
+    async def _charge_on_dispatch() -> None:
+        if reservation_id is not None:
+            await quota_service.charge_reservation_on_dispatch(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+            )
+
     try:
         result = await analysis_service.run_analysis(
             dataset=dataset,
             question=payload.question,
+            request_id=decision.request_id,
+            on_before_dispatch=_charge_on_dispatch if reservation_id is not None else None,
         )
     except AnalyticalOverloadError as oe:
+        if reservation_id is not None:
+            await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="admission_overloaded",
+                workflow_status="failed",
+            )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=oe.message,
             headers={"Retry-After": str(oe.retry_after)},
         ) from oe
+    except QuotaServiceError as qse:
+        if reservation_id is not None:
+            await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="quota_dispatch_blocked",
+                workflow_status="failed",
+            )
+        _raise_quota_http_exception(qse)
+    except BaseException:
+        if reservation_id is not None:
+            await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="request_aborted_before_dispatch",
+                workflow_status="failed",
+            )
+        raise
+
+    if reservation_id is not None:
+        released = await quota_service.release_reservation_if_unspent(
+            session_factory,
+            user_id=current_user.id,
+            reservation_id=reservation_id,
+            reason="no_provider_dispatch",
+            workflow_status=result.status,
+        )
+        if not released:
+            await quota_service.mark_workflow_finished(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                workflow_status=result.status,
+            )
 
     return AnalysisQueryResponse.model_validate(result)
 
@@ -160,18 +393,11 @@ async def execute_dataset_workflow_analysis(
     payload: AnalysisQueryRequest,
     current_user: CurrentUser,
     db: DatabaseSession,
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+    settings: Settings = Depends(get_settings),  # noqa: B008
     orchestration_service: OrchestrationService = Depends(get_orchestration_service),  # noqa: B008
 ) -> WorkflowAnalysisResponse:
-    """Execute authenticated analytical query via LangGraph multi-agent workflow.
-
-    Enforces:
-    - User authentication (CurrentUser)
-    - Dataset ownership (404 if not found or owned by another user)
-    - Dataset readiness (must be in status 'ready')
-    - Multi-agent orchestration: Intent classification, schema grounding,
-      deterministic clarification, planning, SQLGlot validation,
-      restricted DuckDB execution, result interpretation, and execution evidence.
-    """
+    """Execute authenticated analytical query via LangGraph multi-agent workflow."""
     dataset = await dataset_service.get_dataset(
         db=db,
         dataset_id=dataset_id,
@@ -189,6 +415,36 @@ async def execute_dataset_workflow_analysis(
             detail=f"Dataset is in '{dataset.status}' state and not ready for analytical queries.",
         )
 
+    decision = await _admit_analytical_quota(
+        db=db,
+        user_id=current_user.id,
+        dataset_id=dataset_id,
+        payload=payload,
+        endpoint_kind="analysis",
+        x_idempotency_key=x_idempotency_key,
+        settings=settings,
+    )
+
+    if decision.action == "replay_session" and decision.session_id is not None:
+        replayed = await _try_replay_workflow_run(
+            db=db,
+            user_id=current_user.id,
+            dataset_id=dataset_id,
+            session_id=decision.session_id,
+            request_id=decision.request_id,
+        )
+        if replayed is not None:
+            return replayed
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "ANALYSIS_DUPLICATE_REQUEST",
+                "message": "This request identity has already been processed.",
+                "request_id": decision.request_id,
+                "session_id": str(decision.session_id),
+            },
+        )
+
     session = await history_service.get_or_create_session(
         db=db,
         user_id=current_user.id,
@@ -197,20 +453,60 @@ async def execute_dataset_workflow_analysis(
         initial_question=payload.question,
     )
     conv_context = history_service.build_conversation_context(session)
+    session_factory = make_session_factory_from_db(db)
+    reservation_id = decision.reservation_id
+
+    async def _charge_on_dispatch() -> None:
+        if reservation_id is not None:
+            await quota_service.charge_reservation_on_dispatch(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+            )
 
     try:
         result = await orchestration_service.execute_workflow(
             dataset=dataset,
             question=payload.question,
             user_id=current_user.id,
+            request_id=decision.request_id,
             conversation_context=conv_context,
+            on_before_dispatch=_charge_on_dispatch if reservation_id is not None else None,
         )
     except AnalyticalOverloadError as oe:
+        if reservation_id is not None:
+            await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="admission_overloaded",
+                workflow_status="failed",
+            )
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=oe.message,
             headers={"Retry-After": str(oe.retry_after)},
         ) from oe
+    except QuotaServiceError as qse:
+        if reservation_id is not None:
+            await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="quota_dispatch_blocked",
+                workflow_status="failed",
+            )
+        _raise_quota_http_exception(qse)
+    except BaseException:
+        if reservation_id is not None:
+            await quota_service.release_reservation_if_unspent(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                reason="request_aborted_before_dispatch",
+                workflow_status="failed",
+            )
+        raise
 
     response_model = WorkflowAnalysisResponse.model_validate(result)
     response_model.session_id = session.id
@@ -225,6 +521,24 @@ async def execute_dataset_workflow_analysis(
     except Exception as exc:
         logger.warning("Failed to persist run: %s", exc)
 
+    if reservation_id is not None:
+        wf_status = result.status.value if hasattr(result.status, "value") else str(result.status)
+        released = await quota_service.release_reservation_if_unspent(
+            session_factory,
+            user_id=current_user.id,
+            reservation_id=reservation_id,
+            reason="no_provider_dispatch",
+            workflow_status=wf_status,
+        )
+        if not released:
+            await quota_service.mark_workflow_finished(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+                workflow_status=wf_status,
+                session_id=session.id,
+            )
+
     return response_model
 
 
@@ -237,6 +551,8 @@ async def execute_dataset_workflow_stream(
     payload: AnalysisQueryRequest,
     current_user: CurrentUser,
     db: DatabaseSession,
+    x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+    settings: Settings = Depends(get_settings),  # noqa: B008
     orchestration_service: OrchestrationService = Depends(get_orchestration_service),  # noqa: B008
 ) -> StreamingResponse:
     """Stream real-time workflow progress stages via Server-Sent Events (SSE)."""
@@ -257,7 +573,80 @@ async def execute_dataset_workflow_stream(
             detail=f"Dataset is in '{dataset.status}' state and not ready for analytical queries.",
         )
 
-    request_id = str(uuid.uuid4())
+    decision = await _admit_analytical_quota(
+        db=db,
+        user_id=current_user.id,
+        dataset_id=dataset_id,
+        payload=payload,
+        endpoint_kind="analysis_stream",
+        x_idempotency_key=x_idempotency_key,
+        settings=settings,
+    )
+
+    if decision.action == "replay_session" and decision.session_id is not None:
+        replayed = await _try_replay_workflow_run(
+            db=db,
+            user_id=current_user.id,
+            dataset_id=dataset_id,
+            session_id=decision.session_id,
+            request_id=decision.request_id,
+        )
+        if replayed is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "ANALYSIS_DUPLICATE_REQUEST",
+                    "message": "This request identity has already been processed.",
+                    "request_id": decision.request_id,
+                    "session_id": str(decision.session_id),
+                },
+            )
+
+        async def replay_generator() -> AsyncGenerator[str, None]:
+            accepted_evt = StreamProgressEvent(
+                request_id=replayed.request_id,
+                seq=1,
+                event_type="accepted",
+                stage="admission",
+                stage_name="Replaying completed analytical result",
+                status="running",
+                elapsed_ms=0.0,
+                session_id=str(replayed.session_id),
+            )
+            yield f"data: {accepted_evt.model_dump_json()}\n\n"
+            result_evt = StreamProgressEvent(
+                request_id=replayed.request_id,
+                seq=2,
+                event_type="result",
+                status=replayed.status,
+                elapsed_ms=0.0,
+                result=replayed,
+                session_id=str(replayed.session_id),
+            )
+            yield f"data: {result_evt.model_dump_json()}\n\n"
+            completed_evt = StreamProgressEvent(
+                request_id=replayed.request_id,
+                seq=3,
+                event_type="completed",
+                status="completed",
+                elapsed_ms=0.0,
+                session_id=str(replayed.session_id),
+            )
+            yield f"data: {completed_evt.model_dump_json()}\n\n"
+
+        return StreamingResponse(
+            replay_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    request_id = decision.request_id
+    reservation_id = decision.reservation_id
+    session_factory = make_session_factory_from_db(db)
     start_time = time.monotonic()
     cancel_event = await cancellation_registry.register(
         request_id=request_id,
@@ -275,9 +664,19 @@ async def execute_dataset_workflow_stream(
 
     conv_context = history_service.build_conversation_context(session)
 
+    async def _charge_on_dispatch() -> None:
+        if reservation_id is not None:
+            await quota_service.charge_reservation_on_dispatch(
+                session_factory,
+                user_id=current_user.id,
+                reservation_id=reservation_id,
+            )
+
     async def event_generator() -> AsyncGenerator[str, None]:
         seq = 1
         workflow_task: asyncio.Task[OrchestrationResult] | None = None
+        terminal_wf_status = "failed"
+        release_reason = "stream_aborted"
         try:
             # 1. Accepted event
             accepted_evt = StreamProgressEvent(
@@ -306,6 +705,8 @@ async def execute_dataset_workflow_stream(
             yield f"data: {started_evt.model_dump_json()}\n\n"
 
             if cancel_event.is_set():
+                terminal_wf_status = "cancelled"
+                release_reason = "cancelled_before_dispatch"
                 cancelled_evt = StreamProgressEvent(
                     request_id=request_id,
                     seq=seq,
@@ -327,6 +728,7 @@ async def execute_dataset_workflow_stream(
                     request_id=request_id,
                     conversation_context=conv_context,
                     on_failover_event=failover_queue.put_nowait,
+                    on_before_dispatch=_charge_on_dispatch if reservation_id is not None else None,
                 )
             )
 
@@ -352,6 +754,8 @@ async def execute_dataset_workflow_stream(
                     yield f"data: {fo_evt.model_dump_json()}\n\n"
 
                 if cancel_event.is_set():
+                    terminal_wf_status = "cancelled"
+                    release_reason = "cancelled_stream"
                     active_task.cancel()
                     cancelled_evt = StreamProgressEvent(
                         request_id=request_id,
@@ -384,6 +788,10 @@ async def execute_dataset_workflow_stream(
                 yield f"data: {fo_evt.model_dump_json()}\n\n"
 
             result = await active_task
+            terminal_wf_status = (
+                result.status.value if hasattr(result.status, "value") else str(result.status)
+            )
+            release_reason = "no_provider_dispatch"
 
             # Map executed trace events to progressive SSE stages
             for trace in result.trace_events:
@@ -439,6 +847,8 @@ async def execute_dataset_workflow_stream(
             yield f"data: {completed_evt.model_dump_json()}\n\n"
 
         except AnalyticalOverloadError as oe:
+            terminal_wf_status = "failed"
+            release_reason = "admission_overloaded"
             err_evt = StreamProgressEvent(
                 request_id=request_id,
                 seq=seq,
@@ -448,7 +858,21 @@ async def execute_dataset_workflow_stream(
                 payload={"detail": oe.message, "retry_after": oe.retry_after},
             )
             yield f"data: {err_evt.model_dump_json()}\n\n"
+        except QuotaServiceError as qse:
+            terminal_wf_status = "failed"
+            release_reason = "quota_dispatch_blocked"
+            err_evt = StreamProgressEvent(
+                request_id=request_id,
+                seq=seq,
+                event_type="error",
+                status="failed",
+                elapsed_ms=round((time.monotonic() - start_time) * 1000, 2),
+                payload={"code": qse.code, "detail": qse.message},
+            )
+            yield f"data: {err_evt.model_dump_json()}\n\n"
         except Exception as e:
+            terminal_wf_status = "failed"
+            release_reason = "stream_error"
             err_evt = StreamProgressEvent(
                 request_id=request_id,
                 seq=seq,
@@ -465,6 +889,22 @@ async def execute_dataset_workflow_stream(
                     await workflow_task
                 except (asyncio.CancelledError, Exception) as cleanup_exc:
                     logger.debug("Cleaned up cancelled workflow task: %s", cleanup_exc)
+            if reservation_id is not None:
+                released = await quota_service.release_reservation_if_unspent(
+                    session_factory,
+                    user_id=current_user.id,
+                    reservation_id=reservation_id,
+                    reason=release_reason,
+                    workflow_status=terminal_wf_status,
+                )
+                if not released:
+                    await quota_service.mark_workflow_finished(
+                        session_factory,
+                        user_id=current_user.id,
+                        reservation_id=reservation_id,
+                        workflow_status=terminal_wf_status,
+                        session_id=session.id,
+                    )
             await cancellation_registry.unregister(request_id)
 
     return StreamingResponse(

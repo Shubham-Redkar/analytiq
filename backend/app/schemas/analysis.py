@@ -28,6 +28,11 @@ class AnalysisQueryRequest(BaseModel):
         default=None,
         description="Optional analytical session ID to persist run into.",
     )
+    idempotency_key: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional client-generated UUID idempotency key for duplicate protection.",
+    )
 
 
 class AnalysisStatusResponse(BaseModel):
