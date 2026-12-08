@@ -415,15 +415,24 @@ async def execute_dataset_workflow_analysis(
             detail=f"Dataset is in '{dataset.status}' state and not ready for analytical queries.",
         )
 
-    decision = await _admit_analytical_quota(
-        db=db,
-        user_id=current_user.id,
-        dataset_id=dataset_id,
-        payload=payload,
-        endpoint_kind="analysis",
-        x_idempotency_key=x_idempotency_key,
-        settings=settings,
-    )
+    if orchestration_service.will_shortcut_deterministically(dataset, payload.question):
+        decision = QuotaAdmissionDecision(
+            action="deterministic_preflight",
+            reservation_id=None,
+            request_id=str(uuid.uuid4()),
+            idempotency_key=validate_idempotency_key(x_idempotency_key or payload.idempotency_key),
+            session_id=payload.session_id,
+        )
+    else:
+        decision = await _admit_analytical_quota(
+            db=db,
+            user_id=current_user.id,
+            dataset_id=dataset_id,
+            payload=payload,
+            endpoint_kind="analysis",
+            x_idempotency_key=x_idempotency_key,
+            settings=settings,
+        )
 
     if decision.action == "replay_session" and decision.session_id is not None:
         replayed = await _try_replay_workflow_run(
@@ -573,15 +582,24 @@ async def execute_dataset_workflow_stream(
             detail=f"Dataset is in '{dataset.status}' state and not ready for analytical queries.",
         )
 
-    decision = await _admit_analytical_quota(
-        db=db,
-        user_id=current_user.id,
-        dataset_id=dataset_id,
-        payload=payload,
-        endpoint_kind="analysis_stream",
-        x_idempotency_key=x_idempotency_key,
-        settings=settings,
-    )
+    if orchestration_service.will_shortcut_deterministically(dataset, payload.question):
+        decision = QuotaAdmissionDecision(
+            action="deterministic_preflight",
+            reservation_id=None,
+            request_id=str(uuid.uuid4()),
+            idempotency_key=validate_idempotency_key(x_idempotency_key or payload.idempotency_key),
+            session_id=payload.session_id,
+        )
+    else:
+        decision = await _admit_analytical_quota(
+            db=db,
+            user_id=current_user.id,
+            dataset_id=dataset_id,
+            payload=payload,
+            endpoint_kind="analysis_stream",
+            x_idempotency_key=x_idempotency_key,
+            settings=settings,
+        )
 
     if decision.action == "replay_session" and decision.session_id is not None:
         replayed = await _try_replay_workflow_run(

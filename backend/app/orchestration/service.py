@@ -33,6 +33,7 @@ from app.orchestration.contracts import (
     OrchestrationStatus,
 )
 from app.orchestration.graph import build_analytical_workflow_graph
+from app.orchestration.grounding import ground_question_in_schema
 from app.orchestration.state import WorkflowState
 from app.orchestration.tracing import WorkflowTracer
 from app.services.quota_service import QuotaServiceError
@@ -97,6 +98,15 @@ class OrchestrationService:
             max_concurrent=self.settings.analysis_max_concurrent_requests,
             max_pending=self.settings.analysis_max_pending_requests,
         )
+
+    def will_shortcut_deterministically(self, dataset: Dataset, question: str) -> bool:
+        """Return True if deterministic preflight resolves the request with zero LLM calls."""
+        intent, _reason = self.supervisor.check_deterministic_safety(question)
+        if intent != IntentCategory.ANALYTICAL_QUERY:
+            return True
+        context = build_dataset_context(dataset=dataset)
+        grounding = ground_question_in_schema(question, context)
+        return bool(grounding.get("ambiguity_detected"))
 
     async def execute_workflow(
         self,

@@ -954,3 +954,237 @@ async def test_logout_login_restart_persistence_and_individual_expiry(
         snap = await fresh_svc.get_quota_status(db_session, user_id=user.id)
         assert snap.used == expected_used
         assert snap.remaining == expected_rem
+
+
+@pytest.mark.asyncio
+async def test_clock_timestamp_lock_wait_deterministic_exhausted_retention_and_sse_replay(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close M8.3.3 A.1/A.2/A.3/A.5: lock clock, free preflight, retention, SSE replay."""
+    from app.api.v1.analysis import get_llm_provider
+    from app.core.security import generate_session_token, hash_session_token
+    from app.main import app
+    from app.models.session import Session as AuthSession
+    from app.services.storage import storage_service
+
+    user, dataset, parquet_path = await _create_user_and_dataset(
+        db_session, tmp_path, email="m833_closure@example.com"
+    )
+    other_user, other_ds, _ = await _create_user_and_dataset(
+        db_session, tmp_path, email="m833_other@example.com"
+    )
+    token = generate_session_token()
+    db_session.add(
+        AuthSession(
+            user_id=user.id,
+            token_hash=hash_session_token(token),
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+    )
+    await db_session.commit()
+    client.cookies.set("analytiq_session", token)
+
+    factory = get_test_session_factory()
+    svc = QuotaService(cleanup_interval_seconds=0.0)
+    cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        analysis_user_quota_enabled=True,
+        analysis_user_quota_limit=10,
+        analysis_user_quota_window_seconds=21600,
+    )
+
+    # A.1: Hold user row lock in Session 1 while a reservation expires during the wait;
+    # Session 2 waits on the lock, reads clock_timestamp() > tx start, expires old row, and admits!
+    fp = compute_request_fingerprint(
+        user_id=user.id,
+        dataset_id=dataset.id,
+        endpoint_kind="analysis",
+        question="Wait lock check",
+    )
+    async with factory() as s1:
+        async with s1.begin():
+            t0 = await svc._get_db_now(s1)
+            s1.add(
+                AnalysisQuotaReservation(
+                    user_id=user.id,
+                    request_id="expiring-while-waiting",
+                    idempotency_key="exp-wait-0",
+                    request_fingerprint=fp,
+                    endpoint_kind="analysis",
+                    status=QuotaReservationStatus.RESERVED.value,
+                    reserved_at=t0 - timedelta(seconds=10),
+                    reservation_expires_at=t0 + timedelta(milliseconds=250),
+                )
+            )
+            # Exhaust remaining 9 slots so capacity is 0 until expiring-while-waiting expires
+            for i in range(9):
+                c_at = t0 - timedelta(minutes=10 + i)
+                s1.add(
+                    AnalysisQuotaReservation(
+                        user_id=user.id,
+                        request_id=f"fill-{i}",
+                        idempotency_key=f"fill-idem-{i}",
+                        request_fingerprint=fp,
+                        endpoint_kind="analysis",
+                        status=QuotaReservationStatus.CHARGED.value,
+                        reserved_at=c_at,
+                        reservation_expires_at=c_at + timedelta(seconds=180),
+                        charged_at=c_at,
+                        workflow_status="completed",
+                    )
+                )
+
+    async def _hold_lock() -> None:
+        async with factory() as lock_s:
+            async with lock_s.begin():
+                await lock_s.execute(select(User.id).where(User.id == user.id).with_for_update())
+                await asyncio.sleep(0.45)
+
+    hold_task = asyncio.create_task(_hold_lock())
+    await asyncio.sleep(0.05)
+    # Session 2 starts before expiry (+0.05s) but waits ~0.4s for lock -> clock_timestamp sees it!
+    admitted = await svc.reserve_or_check_idempotency(
+        factory,
+        user_id=user.id,
+        request_id=str(uuid.uuid4()),
+        idempotency_key="post-lock-admit",
+        request_fingerprint=fp,
+        endpoint_kind="analysis",
+        settings=cfg,
+    )
+    await hold_task
+    assert admitted.action == "reserved"
+    assert admitted.reservation_id is not None
+
+    # A.3: Insert an 8-day-old terminal record and trigger bounded periodic cleanup via reservation
+    old_ts = datetime.now(UTC) - timedelta(days=8)
+    async with factory() as seed_s:
+        async with seed_s.begin():
+            seed_s.add(
+                AnalysisQuotaReservation(
+                    user_id=other_user.id,
+                    request_id="old-retention-row",
+                    idempotency_key="old-ret-idem",
+                    request_fingerprint="old-fp",
+                    endpoint_kind="analysis",
+                    status=QuotaReservationStatus.RELEASED.value,
+                    reserved_at=old_ts,
+                    reservation_expires_at=old_ts + timedelta(seconds=180),
+                    released_at=old_ts,
+                    created_at=old_ts,
+                    updated_at=old_ts,
+                )
+            )
+    await svc.reserve_or_check_idempotency(
+        factory,
+        user_id=other_user.id,
+        request_id=str(uuid.uuid4()),
+        idempotency_key="trigger-retention",
+        request_fingerprint=compute_request_fingerprint(
+            user_id=other_user.id,
+            dataset_id=other_ds.id,
+            endpoint_kind="analysis",
+            question="Trigger retention",
+        ),
+        endpoint_kind="analysis",
+        settings=cfg,
+    )
+    async with factory() as check_s:
+        old_left = (
+            await check_s.execute(
+                select(AnalysisQuotaReservation).where(
+                    AnalysisQuotaReservation.request_id == "old-retention-row"
+                )
+            )
+        ).scalar_one_or_none()
+        assert old_left is None
+
+    # A.5: SSE replay event ordering + no extra LLM call + no duplicate charge
+    # Reset user's ledger to 1 free slot, run /analysis/stream, then replay same idempotency key
+    async with factory() as reset_s:
+        async with reset_s.begin():
+            row = (
+                await reset_s.execute(
+                    select(AnalysisQuotaReservation).where(
+                        AnalysisQuotaReservation.id == admitted.reservation_id
+                    )
+                )
+            ).scalar_one()
+            row.status = QuotaReservationStatus.RELEASED.value
+            row.released_at = datetime.now(UTC)
+
+    llm_calls = 0
+
+    def _sse_handler(req: LLMRequest) -> LLMResponse:
+        nonlocal llm_calls
+        llm_calls += 1
+        txt = " ".join(m.content for m in req.messages)
+        if "interpretation" in txt.lower() or "summary" in txt.lower():
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "summary": "Total revenue is 300.",
+                        "key_findings": ["Total revenue is 300."],
+                        "follow_up_questions": [],
+                    }
+                ),
+                provider="mock",
+                model="mock",
+            )
+        return LLMResponse(
+            content=json.dumps(
+                {
+                    "status": "ready",
+                    "intent": "Total revenue",
+                    "sql": "SELECT SUM(revenue) AS total_rev FROM dataset",
+                }
+            ),
+            provider="mock",
+            model="mock",
+        )
+
+    monkeypatch.setattr(type(storage_service), "root_path", property(lambda _self: tmp_path))
+    monkeypatch.setattr(storage_service, "get_parquet_file_path", lambda _id: parquet_path)
+    app.dependency_overrides[get_llm_provider] = lambda: _ScriptedLLM("mock", "mock", _sse_handler)
+    try:
+        r_stream1 = await client.post(
+            f"/api/v1/datasets/{dataset.id}/analysis/stream",
+            json={"question": "What is total revenue?"},
+            headers={"X-Idempotency-Key": "sse-replay-key"},
+        )
+        assert r_stream1.status_code == 200
+        calls_after_first = llm_calls
+        assert calls_after_first >= 1
+
+        # Replay exact same stream request -> exact SSE sequence, 0 LLM calls
+        r_stream2 = await client.post(
+            f"/api/v1/datasets/{dataset.id}/analysis/stream",
+            json={"question": "What is total revenue?"},
+            headers={"X-Idempotency-Key": "sse-replay-key"},
+        )
+        assert r_stream2.status_code == 200
+        assert llm_calls == calls_after_first
+        evts = [
+            json.loads(line.removeprefix("data: ").strip())
+            for line in r_stream2.text.splitlines()
+            if line.startswith("data:")
+        ]
+        assert [e["event_type"] for e in evts] == ["accepted", "result", "completed"]
+        assert evts[1]["result"]["rows"] == [[300.0]]
+
+        # A.2: User quota is exhausted (10/10), yet deterministic preflight succeeds at 0 cost!
+        assert (await client.get("/api/v1/analysis/quota")).json()["remaining"] == 0
+        r_det = await client.post(
+            f"/api/v1/datasets/{dataset.id}/analysis",
+            json={"question": "forecast revenue next year"},
+            headers={"X-Idempotency-Key": "det-free-1"},
+        )
+        assert r_det.status_code == 200
+        assert r_det.json()["status"] == "unsupported"
+        assert llm_calls == calls_after_first
+        assert (await client.get("/api/v1/analysis/quota")).json()["remaining"] == 0
+    finally:
+        app.dependency_overrides.pop(get_llm_provider, None)

@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import re
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -167,10 +168,14 @@ def make_session_factory_from_db(db: AsyncSession) -> async_sessionmaker[AsyncSe
 class QuotaService:
     """PostgreSQL-backed rolling-window per-user analytical query quota service."""
 
+    def __init__(self, cleanup_interval_seconds: float = 1800.0) -> None:
+        self._cleanup_interval_seconds = cleanup_interval_seconds
+        self._last_cleanup_monotonic: float = 0.0
+
     @staticmethod
     async def _get_db_now(db: AsyncSession) -> datetime:
-        """Read authoritative UTC timestamp from PostgreSQL."""
-        val = (await db.execute(select(func.now()))).scalar_one()
+        """Read authoritative real-time UTC timestamp from PostgreSQL (post-lock)."""
+        val = (await db.execute(select(func.clock_timestamp()))).scalar_one()
         if val.tzinfo is None:
             return val.replace(tzinfo=UTC)
         return val.astimezone(UTC)
@@ -403,6 +408,31 @@ class QuotaService:
         except SQLAlchemyError as exc:
             logger.error("Quota reservation database error (fail-closed): %s", exc)
             raise QuotaStorageUnavailableError() from exc
+        finally:
+            await self._maybe_purge_expired_records(session_factory, settings=cfg)
+
+    async def _maybe_purge_expired_records(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        settings: Settings,
+    ) -> int:
+        """Periodically execute bounded retention cleanup in a separate short transaction."""
+        now_mono = time.monotonic()
+        if (now_mono - self._last_cleanup_monotonic) < self._cleanup_interval_seconds:
+            return 0
+        self._last_cleanup_monotonic = now_mono
+        try:
+            async with session_factory() as clean_db:
+                async with clean_db.begin():
+                    return await self.purge_expired_ledger_records(
+                        clean_db,
+                        settings=settings,
+                        batch_size=200,
+                    )
+        except SQLAlchemyError:
+            logger.debug("Bounded quota retention cleanup skipped due to DB error", exc_info=True)
+            return 0
 
     async def charge_reservation_on_dispatch(
         self,
