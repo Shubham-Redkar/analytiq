@@ -137,7 +137,8 @@ async def setup_test_db() -> AsyncGenerator[None, None]:
         async with engine.begin() as conn:
             await conn.execute(
                 text(
-                    "TRUNCATE TABLE reports, analysis_runs, analysis_sessions, "
+                    "TRUNCATE TABLE provider_usage_attempts, provider_budget_scopes, "
+                    "reports, analysis_runs, analysis_sessions, "
                     "datasets, sessions, users RESTART IDENTITY CASCADE"
                 )
             )
