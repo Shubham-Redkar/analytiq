@@ -62,6 +62,7 @@ def build_provider_budget_policy(
             verification_status="not_applicable",
             daily_reset_mode=DailyResetMode.ROLLING_24H,
             accounting_mode=TokenAccountingMode.TOTAL,
+            tpd_applicable=False,
         )
 
     if normalized == "groq":
@@ -75,6 +76,8 @@ def build_provider_budget_policy(
             )
         )
         enforced = bool(settings.llm_global_budget_enabled and has_any_limit)
+        # Official Groq docs (console.groq.com/docs/rate-limits) do not verify a fixed
+        # 00:00 UTC calendar reset across RPD/TPD; use conservative rolling 24-hour enforcement.
         return ProviderBudgetPolicy(
             provider="groq",
             model=model_name,
@@ -82,7 +85,7 @@ def build_provider_budget_policy(
             applies=True,
             enforced=enforced,
             verification_status="verified" if has_any_limit else "unverified",
-            daily_reset_mode=DailyResetMode.UTC_MIDNIGHT,
+            daily_reset_mode=DailyResetMode.ROLLING_24H,
             accounting_mode=TokenAccountingMode.TOTAL,
             rpm_limit=settings.groq_budget_rpm,
             rpd_limit=settings.groq_budget_rpd,
@@ -92,6 +95,7 @@ def build_provider_budget_policy(
             account_rpd=settings.groq_budget_account_rpd,
             account_tpm=settings.groq_budget_account_tpm,
             account_tpd=settings.groq_budget_account_tpd,
+            tpd_applicable=True,
         )
 
     if normalized == "gemini":
@@ -104,6 +108,14 @@ def build_provider_budget_policy(
             )
         )
         enforced = bool(settings.llm_global_budget_enabled and all_required_present)
+        # Per Google AI Studio docs (ai.google.dev/gemini-api/docs/rate-limits) & dashboard,
+        # Gemini flash-lite enforces RPM, TPM, and Pacific-midnight RPD; TPD is non-applicable
+        # unless explicitly configured for another model/tier.
+        tpd_applicable = (
+            (not all_required_present)
+            or (settings.gemini_budget_tpd is not None)
+            or (settings.gemini_budget_account_tpd is not None)
+        )
         return ProviderBudgetPolicy(
             provider="gemini",
             model=model_name,
@@ -121,6 +133,7 @@ def build_provider_budget_policy(
             account_rpd=settings.gemini_budget_account_rpd,
             account_tpm=settings.gemini_budget_account_tpm,
             account_tpd=settings.gemini_budget_account_tpd,
+            tpd_applicable=tpd_applicable,
         )
 
     return ProviderBudgetPolicy(

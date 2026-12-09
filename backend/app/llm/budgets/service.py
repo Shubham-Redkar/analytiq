@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.llm.budgets.contracts import (
+    DailyResetMode,
     ProviderBudgetDimension,
     ProviderBudgetError,
     ProviderBudgetExhaustedError,
@@ -42,14 +43,15 @@ def _normalize_dt(dt: datetime) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
-def _compute_rolling_minute_recovery(
+def _compute_sliding_recovery(
     active_entries: list[tuple[datetime, int]],
     *,
     current_used: int,
     requested: int,
     limit: int,
+    window: timedelta = timedelta(seconds=60),
 ) -> datetime | None:
-    """Compute the earliest time rolling-60s usage drops enough to fit ``requested``."""
+    """Compute the earliest time sliding-window usage drops enough to fit ``requested``."""
     if requested > limit:
         return None
     excess = (current_used + requested) - limit
@@ -59,7 +61,7 @@ def _compute_rolling_minute_recovery(
     for ts, units in sorted(active_entries, key=lambda pair: pair[0]):
         freed += units
         if freed >= excess:
-            return _normalize_dt(ts) + timedelta(seconds=60)
+            return _normalize_dt(ts) + window
     return None
 
 
@@ -184,6 +186,8 @@ class ProviderBudgetService:
         overruns = 0
         minute_req_entries: list[tuple[datetime, int]] = []
         minute_tok_entries: list[tuple[datetime, int]] = []
+        daily_req_entries: list[tuple[datetime, int]] = []
+        daily_tok_entries: list[tuple[datetime, int]] = []
 
         for (
             status,
@@ -204,6 +208,8 @@ class ProviderBudgetService:
                 res_ts = _normalize_dt(reserved_at)
                 minute_req_entries.append((res_ts, res_req))
                 minute_tok_entries.append((res_ts, res_tok))
+                daily_req_entries.append((res_ts, res_req))
+                daily_tok_entries.append((res_ts, res_tok))
                 continue
 
             if dispatched_at is None:
@@ -217,6 +223,8 @@ class ProviderBudgetService:
             if disp_ts > daily_start:
                 day_acc_req += acc_req
                 day_acc_tok += acc_tok
+                daily_req_entries.append((disp_ts, acc_req))
+                daily_tok_entries.append((disp_ts, acc_tok))
                 if usage_avail is False:
                     unknown_usage += 1
                 if est_overrun:
@@ -239,6 +247,8 @@ class ProviderBudgetService:
             "estimation_overruns": overruns,
             "minute_req_entries": minute_req_entries,
             "minute_tok_entries": minute_tok_entries,
+            "daily_req_entries": daily_req_entries,
+            "daily_tok_entries": daily_tok_entries,
         }
 
     async def reserve_attempt(
@@ -347,11 +357,12 @@ class ProviderBudgetService:
                         )
                         if policy.rpm_limit is not None and min_req_total + 1 > policy.rpm_limit:
                             limiting.append(ProviderBudgetDimension.RPM.value)
-                            rec = _compute_rolling_minute_recovery(
+                            rec = _compute_sliding_recovery(
                                 totals["minute_req_entries"],
                                 current_used=min_req_total,
                                 requested=1,
                                 limit=policy.rpm_limit,
+                                window=timedelta(seconds=60),
                             )
                             if rec is not None:
                                 recovery_candidates.append(rec)
@@ -361,7 +372,17 @@ class ProviderBudgetService:
                         )
                         if policy.rpd_limit is not None and day_req_total + 1 > policy.rpd_limit:
                             limiting.append(ProviderBudgetDimension.RPD.value)
-                            recovery_candidates.append(totals["next_daily_reset"])
+                            if policy.daily_reset_mode == DailyResetMode.ROLLING_24H:
+                                rec_rpd = _compute_sliding_recovery(
+                                    totals["daily_req_entries"],
+                                    current_used=day_req_total,
+                                    requested=1,
+                                    limit=policy.rpd_limit,
+                                    window=timedelta(hours=24),
+                                )
+                                recovery_candidates.append(rec_rpd or totals["next_daily_reset"])
+                            else:
+                                recovery_candidates.append(totals["next_daily_reset"])
 
                         min_tok_total = (
                             totals["minute_accounted_tokens"] + totals["minute_reserved_tokens"]
@@ -371,11 +392,12 @@ class ProviderBudgetService:
                             and min_tok_total + estimate.reserved_token_units > policy.tpm_limit
                         ):
                             limiting.append(ProviderBudgetDimension.TPM.value)
-                            rec = _compute_rolling_minute_recovery(
+                            rec = _compute_sliding_recovery(
                                 totals["minute_tok_entries"],
                                 current_used=min_tok_total,
                                 requested=estimate.reserved_token_units,
                                 limit=policy.tpm_limit,
+                                window=timedelta(seconds=60),
                             )
                             if rec is not None:
                                 recovery_candidates.append(rec)
@@ -388,7 +410,17 @@ class ProviderBudgetService:
                             and day_tok_total + estimate.reserved_token_units > policy.tpd_limit
                         ):
                             limiting.append(ProviderBudgetDimension.TPD.value)
-                            recovery_candidates.append(totals["next_daily_reset"])
+                            if policy.daily_reset_mode == DailyResetMode.ROLLING_24H:
+                                rec_tpd = _compute_sliding_recovery(
+                                    totals["daily_tok_entries"],
+                                    current_used=day_tok_total,
+                                    requested=estimate.reserved_token_units,
+                                    limit=policy.tpd_limit,
+                                    window=timedelta(hours=24),
+                                )
+                                recovery_candidates.append(rec_tpd or totals["next_daily_reset"])
+                            else:
+                                recovery_candidates.append(totals["next_daily_reset"])
 
                         if limiting:
                             retry_at = max(recovery_candidates) if recovery_candidates else None
@@ -780,6 +812,7 @@ class ProviderBudgetService:
                 enforced=False,
                 daily_reset_mode=policy.daily_reset_mode.value,
                 accounting_mode=policy.accounting_mode.value,
+                tpd_applicable=policy.tpd_applicable,
                 available=True,
                 server_time=db_now,
             )
@@ -801,6 +834,7 @@ class ProviderBudgetService:
                 rpd_limit=policy.rpd_limit,
                 tpm_limit=policy.tpm_limit,
                 tpd_limit=policy.tpd_limit,
+                tpd_applicable=policy.tpd_applicable,
                 available=True,
                 server_time=db_now,
             )
@@ -818,30 +852,52 @@ class ProviderBudgetService:
         if policy.enforced:
             if policy.rpm_limit is not None and min_req >= policy.rpm_limit:
                 limiting.append("rpm")
-                rec = _compute_rolling_minute_recovery(
+                rec = _compute_sliding_recovery(
                     totals["minute_req_entries"],
                     current_used=min_req,
                     requested=1,
                     limit=policy.rpm_limit,
+                    window=timedelta(seconds=60),
                 )
                 if rec:
                     recovery.append(rec)
             if policy.rpd_limit is not None and day_req >= policy.rpd_limit:
                 limiting.append("rpd")
-                recovery.append(totals["next_daily_reset"])
+                if policy.daily_reset_mode == DailyResetMode.ROLLING_24H:
+                    rec_rpd = _compute_sliding_recovery(
+                        totals["daily_req_entries"],
+                        current_used=day_req,
+                        requested=1,
+                        limit=policy.rpd_limit,
+                        window=timedelta(hours=24),
+                    )
+                    recovery.append(rec_rpd or totals["next_daily_reset"])
+                else:
+                    recovery.append(totals["next_daily_reset"])
             if policy.tpm_limit is not None and min_tok >= policy.tpm_limit:
                 limiting.append("tpm")
-                rec = _compute_rolling_minute_recovery(
+                rec = _compute_sliding_recovery(
                     totals["minute_tok_entries"],
                     current_used=min_tok,
                     requested=1,
                     limit=policy.tpm_limit,
+                    window=timedelta(seconds=60),
                 )
                 if rec:
                     recovery.append(rec)
             if policy.tpd_limit is not None and day_tok >= policy.tpd_limit:
                 limiting.append("tpd")
-                recovery.append(totals["next_daily_reset"])
+                if policy.daily_reset_mode == DailyResetMode.ROLLING_24H:
+                    rec_tpd = _compute_sliding_recovery(
+                        totals["daily_tok_entries"],
+                        current_used=day_tok,
+                        requested=1,
+                        limit=policy.tpd_limit,
+                        window=timedelta(hours=24),
+                    )
+                    recovery.append(rec_tpd or totals["next_daily_reset"])
+                else:
+                    recovery.append(totals["next_daily_reset"])
 
         return ProviderBudgetDiagnosticsSnapshot(
             provider=policy.provider,
@@ -855,6 +911,7 @@ class ProviderBudgetService:
             rpd_limit=policy.rpd_limit,
             tpm_limit=policy.tpm_limit,
             tpd_limit=policy.tpd_limit,
+            tpd_applicable=policy.tpd_applicable,
             minute_accounted_requests=totals["minute_accounted_requests"],
             minute_reserved_requests=totals["minute_reserved_requests"],
             minute_accounted_tokens=totals["minute_accounted_tokens"],

@@ -52,6 +52,7 @@ class ProviderBudgetPolicy:
     account_rpd: int | None = None
     account_tpm: int | None = None
     account_tpd: int | None = None
+    tpd_applicable: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -99,8 +99,13 @@ def _print_human(payload: dict[str, Any]) -> None:
         rpd_str = _format_limit(
             s["daily_accounted_requests"], s["daily_reserved_requests"], s["rpd_limit"]
         )
-        tpd_str = _format_limit(
-            s["daily_accounted_tokens"], s["daily_reserved_tokens"], s["tpd_limit"]
+        tpd_str = (
+            _format_limit(s["daily_accounted_tokens"], s["daily_reserved_tokens"], s["tpd_limit"])
+            if s.get("tpd_applicable", True)
+            else (
+                f"not_applicable (accounted={s['daily_accounted_tokens']} "
+                f"reserved={s['daily_reserved_tokens']})"
+            )
         )
         print(f"  RPM: {rpm_str}")
         print(f"  TPM: {tpm_str}")

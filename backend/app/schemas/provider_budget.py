@@ -28,6 +28,7 @@ class ProviderBudgetDiagnosticsSnapshot(BaseModel):
     rpd_limit: int | None = None
     tpm_limit: int | None = None
     tpd_limit: int | None = None
+    tpd_applicable: bool = True
     minute_accounted_requests: int = 0
     minute_reserved_requests: int = 0
     minute_accounted_tokens: int = 0

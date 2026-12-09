@@ -125,10 +125,17 @@ def create_llm_provider(
             fallback_breaker=fallback_breaker,
         )
 
+    # Disable internal provider retry loops when global budget enforcement is active on cloud
+    # providers so every network attempt passes through durable budget & user-quota reservation.
+    default_retries = (
+        0
+        if (cfg.llm_global_budget_enabled and provider_name in ("gemini", "groq"))
+        else cfg.llm_max_provider_retries
+    )
     return _build_single_provider(
         cfg=cfg,
         provider_name=provider_name,
         model_name=model_name,
-        max_retries=overrides.get("max_retries", cfg.llm_max_provider_retries),
+        max_retries=overrides.get("max_retries", default_retries),
         overrides=overrides,
     )
