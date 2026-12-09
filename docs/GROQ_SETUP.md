@@ -2,7 +2,7 @@
 
 AnalytIQ supports **Groq Cloud** as an explicitly selected cloud LLM provider alongside **Google Gemini** (`gemini-3.5-flash-lite`) and **Ollama** (`qwen2.5:7b` for local development).
 
-> **Important Scope Note:** Groq is currently supported as an **explicitly selected provider** (`LLM_PROVIDER=groq`). Automatic provider failover, persistent per-user analytical quotas, and global provider budget enforcement are planned for subsequent milestones and are **not** yet active.
+> **Integration Status:** Groq serves both as a selectable provider (`LLM_PROVIDER=groq`) and as the automatic cloud fallback (`docs/PROVIDER_FAILOVER.md`) under persistent per-user quotas (`docs/USER_QUOTAS.md`) and PostgreSQL global provider budgets (`docs/PROVIDER_BUDGETS.md`).
 
 ---
 

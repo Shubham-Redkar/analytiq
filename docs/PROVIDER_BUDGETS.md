@@ -11,16 +11,16 @@ AnalytIQ enforces durable, cross-user global rate-limit and token-quota protecti
 Every cloud LLM call routed through `FailoverLLMRouter` or `DispatchGuardLLMProvider` passes through PostgreSQL-backed budget admission before making an external provider API call:
 
 1. **Pre-dispatch token estimation (`app/llm/budgets/estimation.py`)**:
-   - Conservatively estimates input tokens (messages + framing overhead + provider-adapted `response_schema`) multiplied by `LLM_BUDGET_SAFETY_MARGIN_RATIO` (default `1.15`).
-   - Adds `max_tokens` (`LLM_MAX_OUTPUT_TOKENS`) when the provider enforces `total` token ceilings (`Groq` and default `Gemini`).
+   - Conservatively estimates input tokens (messages + framing overhead + provider-adapted `response_schema`) multiplied by `LLM_BUDGET_SAFETY_MARGIN_RATIO` (default `1.15`). Note: this heuristic BPE estimator is a conservative safeguard, not a mathematically guaranteed upper bound; if actual provider usage exceeds the estimate, `reconcile_attempt` records full actual usage and flags `estimation_overrun = true`.
+   - Adds `max_tokens` (`LLM_MAX_OUTPUT_TOKENS`) when using `total` accounting (`Groq`, and conservative default `Gemini`). Official Gemini documentation (`https://ai.google.dev/gemini-api/docs/rate-limits`) measures standard TPM on input tokens (`Tokens per minute (input)`); AnalytIQ's default `GEMINI_BUDGET_ACCOUNTING_MODE=total` acts as an independent stricter safeguard (set `input` to match upstream input-only TPM directly).
    - Rejects single requests larger than `TPM` or `TPD` (`ProviderRequestTooLargeError`) before acquiring locks or dispatching.
 2. **Atomic multi-dimensional reservation (`app/llm/budgets/service.py`)**:
    - Acquires a row-level `SELECT ... FOR UPDATE` lock on `provider_budget_scopes` (canonical pool scope key such as `groq:default_org` or `gemini:default_project`).
    - Uses PostgreSQL `clock_timestamp()` after lock acquisition as the single authoritative clock.
    - Enforces all configured windows simultaneously (`RPM`, `RPD`, `TPM`, `TPD`):
      - **Minute windows**: Rolling 60-second window (`clock_timestamp() - 60s`).
-     - **Groq daily reset**: UTC midnight (`utc_midnight`).
-     - **Gemini daily reset**: Pacific midnight via `America/Los_Angeles` DST-aware timezone math (`pacific_midnight`).
+     - **Groq daily window**: Conservative rolling 24-hour window (`rolling_24h`, `clock_timestamp() - 24h`) because official Groq rate-limit documentation (`https://console.groq.com/docs/rate-limits`) does not guarantee a fixed 00:00 UTC calendar reset boundary across all daily limits (preventing midnight double-bursting; does not claim to match Groq's exact server-side reset timer).
+     - **Gemini daily reset**: Pacific midnight via `America/Los_Angeles` DST-aware timezone math (`pacific_midnight`), per Google AI Studio documentation. TPD is non-applicable (`None`) for `gemini-3.5-flash-lite` on this account configuration.
    - Records a durable `ProviderUsageAttempt` ledger row (`status = "reserved"`) with zero prompt/dataset/credential storage and no user foreign key (user account deletion never erases global provider usage).
 3. **Coordinated user-quota & provider-budget commit (`authorize_dispatch_and_charge_user`)**:
    - Always locks in deterministic order: **User row -> Provider scope row**.
@@ -40,11 +40,16 @@ Every cloud LLM call routed through `FailoverLLMRouter` or `DispatchGuardLLMProv
 
 ## Provider Quota Scope & Ceilings
 
-| Provider | Model | Scope Key | Account Limits | Conservative App Ceilings | Daily Reset | Status |
+| Provider | Model | Scope Key | Verified Account Ceilings | Conservative App Ceilings (80%) | Daily Policy | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Groq** | `openai/gpt-oss-20b` | `groq:default_org` | `30` RPM / `1,000` RPD / `8,000` TPM / `200,000` TPD | `24` RPM / `800` RPD / `6,400` TPM / `160,000` TPD | UTC midnight | Verified |
-| **Gemini** | `gemini-3.5-flash-lite` | `gemini:default_project` | Unverified in-repo (verify at `https://aistudio.google.com/rate-limit`) | Unconfigured in dev (`None`) — fail-closed required in production | Pacific midnight | Verification required before prod |
+| **Gemini** | `gemini-3.5-flash-lite` | `gemini:default_project` | `15` RPM / `500` RPD / `250,000` TPM (TPD: N/A) | `12` RPM / `400` RPD / `200,000` TPM (`TPD=not_applicable`) | Pacific midnight (`America/Los_Angeles`) | Verified & Active |
+| **Groq** | `openai/gpt-oss-20b` | `groq:default_org` | `30` RPM / `1,000` RPD / `8,000` TPM / `200,000` TPD | `24` RPM / `800` RPD / `6,400` TPM / `160,000` TPD | Conservative `rolling_24h` | Verified & Active |
 | **Ollama / Mock** | `qwen2.5:7b` | `<provider>:local` | N/A | Excluded from cloud budgets | Rolling 24h | N/A |
+
+### Illustrative Upper Capacity Estimates (Not Guaranteed Throughput)
+- **Gemini:** `400` app RPD / `2` calls per typical answerable question gives ~`200` questions/day (upper bound).
+- **Groq fallback:** `160,000` app TPD / ~`2,041` historical mean tokens per answerable question gives ~`78` questions/day (upper bound).
+- **Important Caveat:** Actual capacity may be lower due to conservative `max_tokens` reservations, multi-step corrections, retries, unknown usage from failed requests, concurrent saturation, and upstream tier limits. Application-level budgets do not guarantee zero upstream 429s or zero external charges if paid billing is enabled on upstream accounts.
 
 ---
 
@@ -56,9 +61,9 @@ Every cloud LLM call routed through `FailoverLLMRouter` or `DispatchGuardLLMProv
 - `LLM_BUDGET_SAFETY_MARGIN_RATIO` (default `1.15`)
 - `GROQ_BUDGET_SCOPE_KEY`, `GROQ_BUDGET_RPM`, `GROQ_BUDGET_RPD`, `GROQ_BUDGET_TPM`, `GROQ_BUDGET_TPD`
 - `GROQ_BUDGET_ACCOUNT_RPM`, `GROQ_BUDGET_ACCOUNT_RPD`, `GROQ_BUDGET_ACCOUNT_TPM`, `GROQ_BUDGET_ACCOUNT_TPD`
-- `GEMINI_BUDGET_SCOPE_KEY`, `GEMINI_BUDGET_RPM`, `GEMINI_BUDGET_RPD`, `GEMINI_BUDGET_TPM`, `GEMINI_BUDGET_TPD`, `GEMINI_BUDGET_ACCOUNTING_MODE`
+- `GEMINI_BUDGET_SCOPE_KEY`, `GEMINI_BUDGET_RPM`, `GEMINI_BUDGET_RPD`, `GEMINI_BUDGET_TPM`, `GEMINI_BUDGET_TPD` (`None`/non-applicable for `gemini-3.5-flash-lite`), `GEMINI_BUDGET_ACCOUNT_RPM`, `GEMINI_BUDGET_ACCOUNT_RPD`, `GEMINI_BUDGET_ACCOUNT_TPM`, `GEMINI_BUDGET_ACCOUNTING_MODE` (`total` conservative safeguard vs `input` upstream TPM)
 
-Startup validation blocks `ENVIRONMENT=production` if `LLM_GLOBAL_BUDGET_ENABLED=false`, if active Groq/Gemini limits are missing/unverified, or if any application ceiling exceeds the verified account ceiling.
+Startup validation blocks `ENVIRONMENT=production` if `LLM_GLOBAL_BUDGET_ENABLED=false`, if active Groq/Gemini required limits are missing/unverified, or if any application ceiling exceeds the verified account ceiling. Note: circuit breakers (`CircuitBreaker`) and admission concurrency limits remain process-local, so single-worker backend deployment (`1` worker) is recommended prior to external state centralization. Use standard PostgreSQL short transactions for Neon transaction-pool compatibility.
 
 ---
 
